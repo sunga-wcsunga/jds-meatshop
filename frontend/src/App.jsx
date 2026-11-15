@@ -3,9 +3,11 @@ import { useEffect, useState } from 'react';
 const API_URL = 'http://localhost:5000';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState('pos'); // 'pos' | 'prices'
+  const [activeTab, setActiveTab] = useState('pos'); // 'pos' | 'prices' | 'inventory'
   const [products, setProducts] = useState([]);
   const [salesHistory, setSalesHistory] = useState([]);
+  const [batches, setBatches] = useState([]);
+  const [spoilageLogs, setSpoilageLogs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState({ type: '', text: '' });
 
@@ -21,6 +23,17 @@ export default function App() {
   const [editingId, setEditingId] = useState(null);
   const [newPrice, setNewPrice] = useState('');
 
+  // Store Manager: New Delivery Batch State
+  const [batchProductId, setBatchProductId] = useState('');
+  const [batchWeight, setBatchWeight] = useState('10.00');
+  const [batchReceivedDate, setBatchReceivedDate] = useState('2026-11-16');
+  const [batchExpirationDate, setBatchExpirationDate] = useState('2026-11-23');
+
+  // Store Manager: Spoilage Log State
+  const [spoilageBatchId, setSpoilageBatchId] = useState('');
+  const [spoilageWeight, setSpoilageWeight] = useState('0.50');
+  const [spoilageReason, setSpoilageReason] = useState('Expired / Past shelf life');
+
   const showBanner = (type, text) => {
     setBanner({ type, text });
     setTimeout(() => setBanner({ type: '', text: '' }), 5000);
@@ -31,8 +44,9 @@ export default function App() {
       const res = await fetch(`${API_URL}/products`);
       const data = await res.json();
       setProducts(data);
-      if (data.length > 0 && !selectedProductId) {
-        setSelectedProductId(String(data[0].productID));
+      if (data.length > 0) {
+        setSelectedProductId((prev) => prev || String(data[0].productID));
+        setBatchProductId((prev) => prev || String(data[0].productID));
       }
     } catch {
       showBanner('error', 'Cannot connect to backend server on port 5000.');
@@ -44,18 +58,50 @@ export default function App() {
   const fetchSales = async () => {
     try {
       const res = await fetch(`${API_URL}/sales`);
-      if (res.ok) {
-        const data = await res.json();
-        setSalesHistory(data);
-      }
+      if (res.ok) setSalesHistory(await res.json());
     } catch {
-      // Ignore silent history fetch errors
+      // Ignore silent fetch errors
     }
   };
 
-  useEffect(() => {
+  const fetchBatches = async () => {
+    try {
+      const res = await fetch(`${API_URL}/batches`);
+      if (res.ok) {
+        const data = await res.json();
+        setBatches(data);
+        if (data.length > 0) {
+          setSpoilageBatchId((prev) => {
+            const stillExists = data.some((b) => String(b.batchID) === String(prev));
+            return stillExists ? prev : String(data[0].batchID);
+          });
+        } else {
+          setSpoilageBatchId('');
+        }
+      }
+    } catch {
+      // Ignore silent fetch errors
+    }
+  };
+
+  const fetchSpoilage = async () => {
+    try {
+      const res = await fetch(`${API_URL}/spoilage`);
+      if (res.ok) setSpoilageLogs(await res.json());
+    } catch {
+      // Ignore silent fetch errors
+    }
+  };
+
+  const refreshAllData = () => {
     fetchProducts();
     fetchSales();
+    fetchBatches();
+    fetchSpoilage();
+  };
+
+  useEffect(() => {
+    refreshAllData();
   }, []);
 
   // --- POS HANDLERS ---
@@ -142,8 +188,7 @@ export default function App() {
       setCart([]);
       setLastReceipt(data);
       showBanner('success', `Sale #${data.transactionID} completed! Total: ₱${Number(data.totalAmount).toFixed(2)}`);
-      fetchProducts();
-      fetchSales();
+      refreshAllData();
     } catch {
       showBanner('error', 'Network error while processing sale.');
     } finally {
@@ -183,6 +228,102 @@ export default function App() {
     }
   };
 
+  // --- STORE MANAGER: BATCH & SPOILAGE HANDLERS ---
+  const handleAddBatch = async (e) => {
+    e.preventDefault();
+    try {
+      const res = await fetch(`${API_URL}/batches`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productID: Number(batchProductId),
+          availableWeightKg: parseFloat(batchWeight),
+          receivedDate: batchReceivedDate,
+          expirationDate: batchExpirationDate,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        showBanner('error', data.error?.message || 'Failed to record batch delivery.');
+        return;
+      }
+
+      showBanner(
+        'success',
+        `Batch #${data.batchID} logged: +${Number(data.availableWeightKg).toFixed(2)} kg of ${data.cutName}`
+      );
+      setBatchWeight('10.00');
+      refreshAllData();
+    } catch {
+      showBanner('error', 'Network error while adding batch.');
+    }
+  };
+
+  const handleLogSpoilage = async (e) => {
+    e.preventDefault();
+    if (!spoilageBatchId) return;
+
+    try {
+      const res = await fetch(`${API_URL}/spoilage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          batchID: Number(spoilageBatchId),
+          weightKg: parseFloat(spoilageWeight),
+          reason: spoilageReason,
+          loggedBy: 2, // manager1
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        showBanner('error', data.error?.message || 'Failed to log spoilage.');
+        return;
+      }
+
+      showBanner(
+        'success',
+        `Spoilage #${data.spoilageID} recorded: -${Number(data.weightKg).toFixed(2)} kg from Batch #${data.batchID} (${data.cutName})`
+      );
+      setSpoilageWeight('0.50');
+      refreshAllData();
+    } catch {
+      showBanner('error', 'Network error while recording spoilage.');
+    }
+  };
+
+  const formatDate = (dateStr) => {
+    if (!dateStr) return '';
+    return new Date(dateStr).toLocaleDateString('en-CA'); // YYYY-MM-DD
+  };
+
+  const getExpiryBadge = (expDateStr) => {
+    const today = new Date('2026-11-16T00:00:00');
+    const expDate = new Date(expDateStr);
+    const diffDays = Math.ceil((expDate - today) / (1000 * 60 * 60 * 24));
+
+    if (diffDays < 0) {
+      return (
+        <span className="bg-red-500/20 text-red-300 border border-red-500/40 px-2 py-0.5 rounded-full text-xs">
+          Expired
+        </span>
+      );
+    }
+    if (diffDays <= 2) {
+      return (
+        <span className="bg-amber-500/20 text-amber-300 border border-amber-500/40 px-2 py-0.5 rounded-full text-xs">
+          Expiring Soon ({diffDays}d)
+        </span>
+      );
+    }
+    return (
+      <span className="bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full text-xs">
+        Fresh ({diffDays}d)
+      </span>
+    );
+  };
+
   return (
     <div className="min-h-screen bg-slate-900 text-slate-100 p-6">
       <div className="max-w-6xl mx-auto">
@@ -193,7 +334,7 @@ export default function App() {
             <p className="text-slate-400 text-sm">Integrated Sales &amp; FIFO Inventory System</p>
           </div>
 
-          <div className="flex bg-slate-800 p-1 rounded-xl border border-slate-700 self-start">
+          <div className="flex flex-wrap bg-slate-800 p-1 rounded-xl border border-slate-700 self-start gap-1">
             <button
               onClick={() => setActiveTab('pos')}
               className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
@@ -213,6 +354,16 @@ export default function App() {
               }`}
             >
               Price &amp; Stock Board
+            </button>
+            <button
+              onClick={() => setActiveTab('inventory')}
+              className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+                activeTab === 'inventory'
+                  ? 'bg-red-600 text-white shadow'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              Batches &amp; Spoilage
             </button>
           </div>
         </header>
@@ -235,7 +386,6 @@ export default function App() {
         ) : activeTab === 'pos' ? (
           /* ================= CASHIER POS VIEW ================= */
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* Left 2 Columns: Weigh-In Form & Recent Sales */}
             <div className="lg:col-span-2 space-y-6">
               <form
                 onSubmit={handleAddToCart}
@@ -276,7 +426,6 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Quick Weight Presets */}
                 <div className="flex flex-wrap items-center justify-between gap-3 mt-4 pt-4 border-t border-slate-700/60">
                   <div className="flex items-center gap-2">
                     <span className="text-xs text-slate-400">Quick kg:</span>
@@ -301,7 +450,6 @@ export default function App() {
                 </div>
               </form>
 
-              {/* Last Completed Receipt */}
               {lastReceipt && (
                 <div className="bg-slate-800/80 border border-emerald-500/30 rounded-xl p-5">
                   <div className="flex justify-between items-center mb-3">
@@ -328,7 +476,6 @@ export default function App() {
                 </div>
               )}
 
-              {/* Recent Transactions Table */}
               <div className="bg-slate-800 border border-slate-700 rounded-xl overflow-hidden shadow-xl">
                 <div className="px-5 py-3.5 border-b border-slate-700 flex justify-between items-center">
                   <h3 className="text-sm font-semibold text-white">Recent Sales Log</h3>
@@ -365,7 +512,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Right Column: Current Order Cart */}
             <div className="bg-slate-800 border border-slate-700 rounded-xl p-6 shadow-xl flex flex-col justify-between h-fit">
               <div>
                 <h2 className="text-lg font-semibold text-white border-b border-slate-700 pb-3 mb-4">
@@ -437,7 +583,7 @@ export default function App() {
               </div>
             </div>
           </div>
-        ) : (
+        ) : activeTab === 'prices' ? (
           /* ================= PRICE & STOCK BOARD VIEW ================= */
           <div className="bg-slate-800 border border-slate-700 rounded-xl overflow-hidden shadow-xl">
             <table className="w-full text-left border-collapse">
@@ -508,6 +654,236 @@ export default function App() {
                 ))}
               </tbody>
             </table>
+          </div>
+        ) : (
+          /* ================= STORE MANAGER: BATCHES & SPOILAGE VIEW ================= */
+          <div className="space-y-6">
+            {/* Top Forms Grid: Log New Delivery + Record Spoilage */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* Form 1: Log Incoming Delivery Batch */}
+              <form
+                onSubmit={handleAddBatch}
+                className="bg-slate-800 border border-slate-700 rounded-xl p-6 shadow-xl space-y-4"
+              >
+                <div>
+                  <h2 className="text-lg font-semibold text-white">Log Incoming Batch Delivery</h2>
+                  <p className="text-xs text-slate-400">
+                    Adds new stock into FIFO queue ordered by expiration date.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
+                      Meat Cut
+                    </label>
+                    <select
+                      value={batchProductId}
+                      onChange={(e) => setBatchProductId(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                    >
+                      {products.map((p) => (
+                        <option key={p.productID} value={p.productID}>
+                          {p.cutName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
+                      Delivered Weight (kg)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.1"
+                      value={batchWeight}
+                      onChange={(e) => setBatchWeight(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
+                      Received Date
+                    </label>
+                    <input
+                      type="date"
+                      value={batchReceivedDate}
+                      onChange={(e) => setBatchReceivedDate(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
+                      Expiration Date
+                    </label>
+                    <input
+                      type="date"
+                      value={batchExpirationDate}
+                      onChange={(e) => setBatchExpirationDate(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                      required
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2.5 rounded-lg text-sm transition-colors"
+                >
+                  + Add Stock Batch
+                </button>
+              </form>
+
+              {/* Form 2: Record Spoilage / Wastage */}
+              <form
+                onSubmit={handleLogSpoilage}
+                className="bg-slate-800 border border-slate-700 rounded-xl p-6 shadow-xl space-y-4"
+              >
+                <div>
+                  <h2 className="text-lg font-semibold text-white">Record Spoilage / Wastage</h2>
+                  <p className="text-xs text-slate-400">
+                    Deducts spoiled weight directly from the selected batch and logs accountability.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
+                      Target Batch
+                    </label>
+                    <select
+                      value={spoilageBatchId}
+                      onChange={(e) => setSpoilageBatchId(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                    >
+                      {batches.map((b) => (
+                        <option key={b.batchID} value={b.batchID}>
+                          Batch #{b.batchID} — {b.cutName} ({Number(b.availableWeightKg).toFixed(2)} kg)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
+                      Spoiled Weight (kg)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.05"
+                      value={spoilageWeight}
+                      onChange={(e) => setSpoilageWeight(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                      required
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
+                    Reason
+                  </label>
+                  <input
+                    type="text"
+                    value={spoilageReason}
+                    onChange={(e) => setSpoilageReason(e.target.value)}
+                    placeholder="e.g., Expired / Past shelf life, Trimming loss"
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                    required
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={batches.length === 0}
+                  className="w-full bg-red-600 hover:bg-red-500 disabled:bg-slate-700 text-white font-semibold py-2.5 rounded-lg text-sm transition-colors"
+                >
+                  Log Spoilage Deduction
+                </button>
+              </form>
+            </div>
+
+            {/* Active FIFO Batches Table */}
+            <div className="bg-slate-800 border border-slate-700 rounded-xl overflow-hidden shadow-xl">
+              <div className="px-5 py-3.5 border-b border-slate-700 flex justify-between items-center">
+                <h3 className="text-sm font-semibold text-white">Active Inventory Batches (FIFO Queue)</h3>
+                <span className="text-xs text-slate-400">Oldest expiration date sells first</span>
+              </div>
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="bg-slate-950/60 text-slate-400 text-xs uppercase border-b border-slate-700">
+                    <th className="py-3 px-4">Batch #</th>
+                    <th className="py-3 px-4">Meat Cut</th>
+                    <th className="py-3 px-4">Remaining (kg)</th>
+                    <th className="py-3 px-4">Received</th>
+                    <th className="py-3 px-4">Expiration</th>
+                    <th className="py-3 px-4 text-right">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-700/60">
+                  {batches.map((b) => (
+                    <tr key={b.batchID} className="hover:bg-slate-700/30">
+                      <td className="py-3 px-4 font-semibold text-white">#{b.batchID}</td>
+                      <td className="py-3 px-4 text-slate-200">{b.cutName}</td>
+                      <td className="py-3 px-4 font-medium text-emerald-400">
+                        {Number(b.availableWeightKg).toFixed(2)} kg
+                      </td>
+                      <td className="py-3 px-4 text-slate-400 text-xs">{formatDate(b.receivedDate)}</td>
+                      <td className="py-3 px-4 text-slate-300 text-xs">{formatDate(b.expirationDate)}</td>
+                      <td className="py-3 px-4 text-right">{getExpiryBadge(b.expirationDate)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Recent Spoilage Audit Log */}
+            <div className="bg-slate-800 border border-slate-700 rounded-xl overflow-hidden shadow-xl">
+              <div className="px-5 py-3.5 border-b border-slate-700">
+                <h3 className="text-sm font-semibold text-white">Spoilage &amp; Wastage Audit Log</h3>
+              </div>
+              {spoilageLogs.length === 0 ? (
+                <p className="p-5 text-sm text-slate-400">No spoilage incidents logged yet.</p>
+              ) : (
+                <table className="w-full text-left text-sm">
+                  <thead>
+                    <tr className="bg-slate-950/60 text-slate-400 text-xs uppercase border-b border-slate-700">
+                      <th className="py-3 px-4">Log #</th>
+                      <th className="py-3 px-4">Batch &amp; Cut</th>
+                      <th className="py-3 px-4">Weight Lost</th>
+                      <th className="py-3 px-4">Reason</th>
+                      <th className="py-3 px-4">Logged By</th>
+                      <th className="py-3 px-4 text-right">Timestamp</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-700/60">
+                    {spoilageLogs.map((log) => (
+                      <tr key={log.spoilageID}>
+                        <td className="py-3 px-4 font-medium text-white">#{log.spoilageID}</td>
+                        <td className="py-3 px-4 text-slate-200">
+                          Batch #{log.batchID} ({log.cutName})
+                        </td>
+                        <td className="py-3 px-4 font-semibold text-red-400">
+                          -{Number(log.weightKg).toFixed(2)} kg
+                        </td>
+                        <td className="py-3 px-4 text-slate-300">{log.reason}</td>
+                        <td className="py-3 px-4 text-slate-400 text-xs">{log.loggedByName}</td>
+                        <td className="py-3 px-4 text-right text-slate-400 text-xs">
+                          {new Date(log.loggedAt).toLocaleString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
           </div>
         )}
       </div>

@@ -98,7 +98,185 @@ app.post('/products', async (req, res) => {
   }
 });
 
-// GET /sales - List recent sales transactions with line items
+// GET /batches - List active inventory batches ordered by FIFO priority
+app.get('/batches', async (req, res) => {
+  try {
+    const [rows] = await pool.query(`
+      SELECT 
+        b.batchID,
+        b.productID,
+        m.cutName,
+        m.category,
+        b.availableWeightKg,
+        b.receivedDate,
+        b.expirationDate
+      FROM inventory_batches b
+      JOIN meat_cuts m ON b.productID = m.productID
+      WHERE b.availableWeightKg > 0
+      ORDER BY b.expirationDate ASC, b.receivedDate ASC, b.batchID ASC
+    `);
+    res.status(200).json(rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to fetch inventory batches.' } });
+  }
+});
+
+// POST /batches - Log a new incoming delivery batch
+app.post('/batches', async (req, res) => {
+  const { productID, availableWeightKg, receivedDate, expirationDate } = req.body;
+  const parsedWeight = parseFloat(availableWeightKg);
+
+  if (!productID || isNaN(parsedWeight) || parsedWeight <= 0 || !receivedDate || !expirationDate) {
+    return res.status(422).json({
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: 'productID, positive availableWeightKg, receivedDate, and expirationDate are required.'
+      }
+    });
+  }
+
+  if (new Date(expirationDate) < new Date(receivedDate)) {
+    return res.status(422).json({
+      error: {
+        code: 'INVALID_DATES',
+        message: 'Expiration date cannot be earlier than the received date.'
+      }
+    });
+  }
+
+  try {
+    const [productRows] = await pool.query('SELECT cutName FROM meat_cuts WHERE productID = ?', [productID]);
+    if (productRows.length === 0) {
+      return res.status(404).json({
+        error: { code: 'PRODUCT_NOT_FOUND', message: `Meat cut ID ${productID} does not exist.` }
+      });
+    }
+
+    const [result] = await pool.query(
+      'INSERT INTO inventory_batches (productID, availableWeightKg, receivedDate, expirationDate) VALUES (?, ?, ?, ?)',
+      [Number(productID), Number(parsedWeight.toFixed(3)), receivedDate, expirationDate]
+    );
+
+    res.status(201).json({
+      batchID: result.insertId,
+      productID: Number(productID),
+      cutName: productRows[0].cutName,
+      availableWeightKg: Number(parsedWeight.toFixed(3)),
+      receivedDate,
+      expirationDate
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to log incoming batch.' } });
+  }
+});
+
+// GET /spoilage - List recent spoilage logs
+app.get('/spoilage', async (req, res) => {
+  try {
+    const [rows] = await pool.query(`
+      SELECT 
+        s.spoilageID,
+        s.batchID,
+        m.cutName,
+        s.weightKg,
+        s.reason,
+        u.username AS loggedByName,
+        s.loggedAt
+      FROM spoilage_logs s
+      JOIN inventory_batches b ON s.batchID = b.batchID
+      JOIN meat_cuts m ON b.productID = m.productID
+      JOIN users u ON s.loggedBy = u.userID
+      ORDER BY s.loggedAt DESC, s.spoilageID DESC
+      LIMIT 20
+    `);
+    res.status(200).json(rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to fetch spoilage logs.' } });
+  }
+});
+
+// POST /spoilage - Deduct spoiled/expired meat from a specific batch and log it
+app.post('/spoilage', async (req, res) => {
+  const { batchID, weightKg, reason, loggedBy = 2 } = req.body;
+  const parsedWeight = parseFloat(weightKg);
+
+  if (!batchID || isNaN(parsedWeight) || parsedWeight <= 0 || !reason || !reason.trim()) {
+    return res.status(422).json({
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: 'batchID, positive weightKg, and a reason are required.'
+      }
+    });
+  }
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    const [batches] = await conn.query(
+      `SELECT b.batchID, b.availableWeightKg, m.cutName 
+       FROM inventory_batches b
+       JOIN meat_cuts m ON b.productID = m.productID
+       WHERE b.batchID = ? FOR UPDATE`,
+      [Number(batchID)]
+    );
+
+    if (batches.length === 0) {
+      await conn.rollback();
+      return res.status(404).json({
+        error: { code: 'BATCH_NOT_FOUND', message: `Batch #${batchID} was not found.` }
+      });
+    }
+
+    const batch = batches[0];
+    const currentAvail = parseFloat(batch.availableWeightKg);
+
+    if (currentAvail + 1e-9 < parsedWeight) {
+      await conn.rollback();
+      return res.status(422).json({
+        error: {
+          code: 'INSUFFICIENT_BATCH_STOCK',
+          message: `Cannot log ${parsedWeight.toFixed(2)} kg spoilage. Batch #${batchID} (${batch.cutName}) only has ${currentAvail.toFixed(2)} kg.`
+        }
+      });
+    }
+
+    const updatedWeight = Number((currentAvail - parsedWeight).toFixed(3));
+
+    await conn.query(
+      'UPDATE inventory_batches SET availableWeightKg = ? WHERE batchID = ?',
+      [updatedWeight, Number(batchID)]
+    );
+
+    const [insertResult] = await conn.query(
+      'INSERT INTO spoilage_logs (batchID, weightKg, reason, loggedBy) VALUES (?, ?, ?, ?)',
+      [Number(batchID), Number(parsedWeight.toFixed(3)), reason.trim(), Number(loggedBy)]
+    );
+
+    await conn.commit();
+
+    res.status(201).json({
+      spoilageID: insertResult.insertId,
+      batchID: Number(batchID),
+      cutName: batch.cutName,
+      weightKg: Number(parsedWeight.toFixed(3)),
+      remainingBatchWeightKg: updatedWeight,
+      reason: reason.trim(),
+      loggedBy: Number(loggedBy)
+    });
+  } catch (err) {
+    await conn.rollback();
+    console.error(err);
+    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to record spoilage log.' } });
+  } finally {
+    conn.release();
+  }
+});
+
+// GET /sales - List recent sales transactions
 app.get('/sales', async (req, res) => {
   try {
     const [sales] = await pool.query(`
@@ -149,7 +327,6 @@ app.post('/sales', async (req, res) => {
         });
       }
 
-      // 1. Fetch current live price of the cut
       const [productRows] = await conn.query(
         'SELECT productID, cutName, unitPricePerKg FROM meat_cuts WHERE productID = ?',
         [productID]
@@ -164,7 +341,6 @@ app.post('/sales', async (req, res) => {
       const product = productRows[0];
       const lockedPrice = parseFloat(product.unitPricePerKg);
 
-      // 2. Lock and fetch active batches ordered oldest-first (FIFO)
       const [batches] = await conn.query(
         `SELECT batchID, availableWeightKg 
          FROM inventory_batches 
@@ -185,7 +361,6 @@ app.post('/sales', async (req, res) => {
         });
       }
 
-      // 3. Allocate weight across batches in FIFO order
       for (const batch of batches) {
         if (remainingWeightToFulfill <= 0.0001) break;
 
@@ -209,14 +384,12 @@ app.post('/sales', async (req, res) => {
       }
     }
 
-    // 4. Create the parent sales transaction record
     const [saleResult] = await conn.query(
       'INSERT INTO sales_transactions (cashierID, totalAmount, paymentType) VALUES (?, ?, ?)',
       [cashierID, totalAmount.toFixed(2), paymentType]
     );
     const transactionID = saleResult.insertId;
 
-    // 5. Deduct batch weights and insert locked line items
     const recordedLineItems = [];
     for (const d of preparedDeductions) {
       await conn.query(
