@@ -1,6 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 const API_URL = 'http://localhost:5000';
+
+const getTodayISO = () => new Date().toISOString().slice(0, 10);
+const getPlusDaysISO = (days) => {
+  const d = new Date();
+  d.setDate(d.getDate() + days);
+  return d.toISOString().slice(0, 10);
+};
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('pos'); // 'pos' | 'prices' | 'inventory'
@@ -11,25 +18,39 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState({ type: '', text: '' });
 
-  // POS Cart State
+  // POS State
   const [selectedProductId, setSelectedProductId] = useState('');
+  const [posSearch, setPosSearch] = useState('');
+  const [posCategory, setPosCategory] = useState('All');
   const [weightInput, setWeightInput] = useState('1.00');
   const [paymentType, setPaymentType] = useState('Cash');
+  const [paymentReference, setPaymentReference] = useState('');
   const [cart, setCart] = useState([]);
   const [checkingOut, setCheckingOut] = useState(false);
-  const [lastReceipt, setLastReceipt] = useState(null);
+  const [activeReceipt, setActiveReceipt] = useState(null);
+  const [loadingReceiptId, setLoadingReceiptId] = useState(null);
+  const [receiptSearch, setReceiptSearch] = useState('');
 
-  // Price Editor State
+  // Price & Catalog Board State
+  const [boardSearch, setBoardSearch] = useState('');
   const [editingId, setEditingId] = useState(null);
   const [newPrice, setNewPrice] = useState('');
+  const [showNewCutModal, setShowNewCutModal] = useState(false);
+  const [newCutForm, setNewCutForm] = useState({
+    cutName: '',
+    category: 'Pork',
+    unitPricePerKg: '',
+    initialWeightKg: '',
+    expirationDate: getPlusDaysISO(7),
+  });
+  const [creatingCut, setCreatingCut] = useState(false);
 
-  // Store Manager: New Delivery Batch State
+  // Store Manager: Batch & Spoilage State
   const [batchProductId, setBatchProductId] = useState('');
   const [batchWeight, setBatchWeight] = useState('10.00');
-  const [batchReceivedDate, setBatchReceivedDate] = useState('2026-11-16');
-  const [batchExpirationDate, setBatchExpirationDate] = useState('2026-11-23');
+  const [batchReceivedDate, setBatchReceivedDate] = useState(getTodayISO());
+  const [batchExpirationDate, setBatchExpirationDate] = useState(getPlusDaysISO(7));
 
-  // Store Manager: Spoilage Log State
   const [spoilageBatchId, setSpoilageBatchId] = useState('');
   const [spoilageWeight, setSpoilageWeight] = useState('0.50');
   const [spoilageReason, setSpoilageReason] = useState('Expired / Past shelf life');
@@ -60,7 +81,7 @@ export default function App() {
       const res = await fetch(`${API_URL}/sales`);
       if (res.ok) setSalesHistory(await res.json());
     } catch {
-      // Ignore silent fetch errors
+      // Ignore silent fetch error
     }
   };
 
@@ -72,15 +93,15 @@ export default function App() {
         setBatches(data);
         if (data.length > 0) {
           setSpoilageBatchId((prev) => {
-            const stillExists = data.some((b) => String(b.batchID) === String(prev));
-            return stillExists ? prev : String(data[0].batchID);
+            const exists = data.some((b) => String(b.batchID) === String(prev));
+            return exists ? prev : String(data[0].batchID);
           });
         } else {
           setSpoilageBatchId('');
         }
       }
     } catch {
-      // Ignore silent fetch errors
+      // Ignore silent fetch error
     }
   };
 
@@ -89,7 +110,7 @@ export default function App() {
       const res = await fetch(`${API_URL}/spoilage`);
       if (res.ok) setSpoilageLogs(await res.json());
     } catch {
-      // Ignore silent fetch errors
+      // Ignore silent fetch error
     }
   };
 
@@ -103,6 +124,38 @@ export default function App() {
   useEffect(() => {
     refreshAllData();
   }, []);
+
+  const categories = useMemo(() => {
+    const unique = Array.from(new Set(products.map((p) => p.category)));
+    return ['All', ...unique];
+  }, [products]);
+
+  const filteredPosProducts = useMemo(() => {
+    return products.filter((p) => {
+      const matchesCat = posCategory === 'All' || p.category === posCategory;
+      const matchesQuery = p.cutName.toLowerCase().includes(posSearch.toLowerCase());
+      return matchesCat && matchesQuery;
+    });
+  }, [products, posCategory, posSearch]);
+
+  const filteredBoardProducts = useMemo(() => {
+    return products.filter(
+      (p) =>
+        p.cutName.toLowerCase().includes(boardSearch.toLowerCase()) ||
+        p.category.toLowerCase().includes(boardSearch.toLowerCase())
+    );
+  }, [products, boardSearch]);
+
+  const filteredSales = useMemo(() => {
+    if (!receiptSearch.trim()) return salesHistory;
+    const q = receiptSearch.toLowerCase();
+    return salesHistory.filter(
+      (s) =>
+        (s.referenceNumber && s.referenceNumber.toLowerCase().includes(q)) ||
+        String(s.transactionID).includes(q) ||
+        s.paymentType.toLowerCase().includes(q)
+    );
+  }, [salesHistory, receiptSearch]);
 
   // --- POS HANDLERS ---
   const handleAddToCart = (e) => {
@@ -172,6 +225,7 @@ export default function App() {
         body: JSON.stringify({
           cashierID: 1,
           paymentType,
+          paymentReference: paymentType === 'Cash' ? '' : paymentReference,
           lineItems: cart.map((item) => ({
             productID: item.productID,
             itemWeight: item.itemWeight,
@@ -186,8 +240,9 @@ export default function App() {
       }
 
       setCart([]);
-      setLastReceipt(data);
-      showBanner('success', `Sale #${data.transactionID} completed! Total: ₱${Number(data.totalAmount).toFixed(2)}`);
+      setPaymentReference('');
+      setActiveReceipt({ ...data, isReprint: false });
+      showBanner('success', `Receipt ${data.referenceNumber} issued! Total: ₱${Number(data.totalAmount).toFixed(2)}`);
       refreshAllData();
     } catch {
       showBanner('error', 'Network error while processing sale.');
@@ -196,7 +251,24 @@ export default function App() {
     }
   };
 
-  // --- PRICE EDITOR HANDLERS ---
+  const handleOpenReceipt = async (transactionID) => {
+    setLoadingReceiptId(transactionID);
+    try {
+      const res = await fetch(`${API_URL}/sales/${transactionID}`);
+      const data = await res.json();
+      if (!res.ok) {
+        showBanner('error', data.error?.message || 'Could not load receipt details.');
+        return;
+      }
+      setActiveReceipt({ ...data, isReprint: true });
+    } catch {
+      showBanner('error', 'Network error while loading receipt.');
+    } finally {
+      setLoadingReceiptId(null);
+    }
+  };
+
+  // --- CATALOG & PRICE HANDLERS ---
   const startEditing = (product) => {
     setEditingId(product.productID);
     setNewPrice(product.unitPricePerKg);
@@ -225,6 +297,46 @@ export default function App() {
       fetchProducts();
     } catch {
       showBanner('error', 'Network error while saving price.');
+    }
+  };
+
+  const handleCreateNewCut = async (e) => {
+    e.preventDefault();
+    setCreatingCut(true);
+    try {
+      const res = await fetch(`${API_URL}/products`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cutName: newCutForm.cutName,
+          category: newCutForm.category,
+          unitPricePerKg: parseFloat(newCutForm.unitPricePerKg),
+          initialWeightKg: newCutForm.initialWeightKg ? parseFloat(newCutForm.initialWeightKg) : 0,
+          expirationDate: newCutForm.expirationDate,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        showBanner('error', data.error?.message || 'Failed to add new meat cut.');
+        return;
+      }
+
+      setShowNewCutModal(false);
+      setNewCutForm({
+        cutName: '',
+        category: 'Pork',
+        unitPricePerKg: '',
+        initialWeightKg: '',
+        expirationDate: getPlusDaysISO(7),
+      });
+      setSelectedProductId(String(data.productID));
+      showBanner('success', `Added new meat cut "${data.cutName}" at ₱${Number(data.unitPricePerKg).toFixed(2)}/kg`);
+      refreshAllData();
+    } catch {
+      showBanner('error', 'Network error while creating meat cut.');
+    } finally {
+      setCreatingCut(false);
     }
   };
 
@@ -272,7 +384,7 @@ export default function App() {
           batchID: Number(spoilageBatchId),
           weightKg: parseFloat(spoilageWeight),
           reason: spoilageReason,
-          loggedBy: 2, // manager1
+          loggedBy: 2,
         }),
       });
 
@@ -295,253 +407,402 @@ export default function App() {
 
   const formatDate = (dateStr) => {
     if (!dateStr) return '';
-    return new Date(dateStr).toLocaleDateString('en-CA'); // YYYY-MM-DD
+    return new Date(dateStr).toLocaleDateString('en-CA');
+  };
+
+  const getStockStatusBadge = (stockKg) => {
+    const val = Number(stockKg);
+    if (val <= 0) {
+      return (
+        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-red-100 text-red-800 border border-red-200">
+          Out of Stock
+        </span>
+      );
+    }
+    if (val <= 5) {
+      return (
+        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+          Low Stock ({val.toFixed(2)} kg)
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+        {val.toFixed(2)} kg in stock
+      </span>
+    );
   };
 
   const getExpiryBadge = (expDateStr) => {
-    const today = new Date('2026-11-16T00:00:00');
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
     const expDate = new Date(expDateStr);
     const diffDays = Math.ceil((expDate - today) / (1000 * 60 * 60 * 24));
 
     if (diffDays < 0) {
       return (
-        <span className="bg-red-500/20 text-red-300 border border-red-500/40 px-2 py-0.5 rounded-full text-xs">
+        <span className="bg-red-100 text-red-800 border border-red-200 px-2.5 py-0.5 rounded-full text-xs font-semibold">
           Expired
         </span>
       );
     }
     if (diffDays <= 2) {
       return (
-        <span className="bg-amber-500/20 text-amber-300 border border-amber-500/40 px-2 py-0.5 rounded-full text-xs">
+        <span className="bg-amber-100 text-amber-800 border border-amber-200 px-2.5 py-0.5 rounded-full text-xs font-semibold">
           Expiring Soon ({diffDays}d)
         </span>
       );
     }
     return (
-      <span className="bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full text-xs">
+      <span className="bg-emerald-100 text-emerald-800 border border-emerald-200 px-2.5 py-0.5 rounded-full text-xs font-semibold">
         Fresh ({diffDays}d)
       </span>
     );
   };
 
+  const selectedProductObj = products.find((p) => String(p.productID) === String(selectedProductId));
+
   return (
-    <div className="min-h-screen bg-slate-900 text-slate-100 p-6">
-      <div className="max-w-6xl mx-auto">
-        {/* Top Header & Navigation */}
-        <header className="flex flex-col md:flex-row md:items-center md:justify-between border-b border-slate-800 pb-5 mb-6 gap-4">
-          <div>
-            <h1 className="text-2xl font-bold text-red-500">JD&apos;s Meatshop</h1>
-            <p className="text-slate-400 text-sm">Integrated Sales &amp; FIFO Inventory System</p>
+    <div className="min-h-screen bg-slate-100 text-slate-800">
+      <style>{`
+        @media print {
+          body * {
+            visibility: hidden;
+          }
+          #printable-receipt, #printable-receipt * {
+            visibility: visible;
+          }
+          #printable-receipt {
+            position: fixed;
+            left: 0;
+            top: 0;
+            width: 100%;
+            max-width: 380px;
+            box-shadow: none !important;
+            border: none !important;
+          }
+          .no-print {
+            display: none !important;
+          }
+        }
+      `}</style>
+
+      {/* Top Retail Header Bar */}
+      <header className="bg-white border-b border-slate-200 shadow-xs sticky top-0 z-20">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-red-700 text-white flex items-center justify-center font-extrabold text-lg shadow-sm">
+              JD
+            </div>
+            <div>
+              <h1 className="text-xl font-bold text-slate-900 tracking-tight">JD&apos;s Meatshop</h1>
+              <p className="text-xs text-slate-500 font-medium">Point of Sale &amp; FIFO Inventory Control</p>
+            </div>
           </div>
 
-          <div className="flex flex-wrap bg-slate-800 p-1 rounded-xl border border-slate-700 self-start gap-1">
+          <nav className="flex flex-wrap bg-slate-100 p-1 rounded-xl border border-slate-200 gap-1 self-start md:self-auto">
             <button
               onClick={() => setActiveTab('pos')}
-              className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+              className={`px-4 py-2 rounded-lg text-sm font-semibold transition-all ${
                 activeTab === 'pos'
-                  ? 'bg-red-600 text-white shadow'
-                  : 'text-slate-300 hover:text-white'
+                  ? 'bg-red-700 text-white shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
               }`}
             >
               Cashier POS
             </button>
             <button
               onClick={() => setActiveTab('prices')}
-              className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+              className={`px-4 py-2 rounded-lg text-sm font-semibold transition-all ${
                 activeTab === 'prices'
-                  ? 'bg-red-600 text-white shadow'
-                  : 'text-slate-300 hover:text-white'
+                  ? 'bg-red-700 text-white shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
               }`}
             >
-              Price &amp; Stock Board
+              Price &amp; Catalog Board
             </button>
             <button
               onClick={() => setActiveTab('inventory')}
-              className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+              className={`px-4 py-2 rounded-lg text-sm font-semibold transition-all ${
                 activeTab === 'inventory'
-                  ? 'bg-red-600 text-white shadow'
-                  : 'text-slate-300 hover:text-white'
+                  ? 'bg-red-700 text-white shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
               }`}
             >
               Batches &amp; Spoilage
             </button>
-          </div>
-        </header>
+          </nav>
+        </div>
+      </header>
 
-        {/* Status Notification Banner */}
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6">
+        {/* Notification Toast Banner */}
         {banner.text && (
           <div
-            className={`mb-6 px-4 py-3 rounded-xl border text-sm font-medium ${
+            className={`mb-6 px-4 py-3.5 rounded-xl border text-sm font-semibold flex items-center justify-between shadow-xs ${
               banner.type === 'error'
-                ? 'bg-red-500/10 border-red-500/40 text-red-300'
-                : 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300'
+                ? 'bg-red-50 border-red-300 text-red-800'
+                : 'bg-emerald-50 border-emerald-300 text-emerald-800'
             }`}
           >
-            {banner.text}
+            <span>{banner.text}</span>
+            <button
+              onClick={() => setBanner({ type: '', text: '' })}
+              className="text-xs underline opacity-75 hover:opacity-100 ml-4"
+            >
+              Dismiss
+            </button>
           </div>
         )}
 
         {loading ? (
-          <p className="text-slate-400">Connecting to JD&apos;s Meatshop database...</p>
+          <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-slate-500">
+            Loading JD&apos;s Meatshop catalog and inventory...
+          </div>
         ) : activeTab === 'pos' ? (
           /* ================= CASHIER POS VIEW ================= */
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            <div className="lg:col-span-2 space-y-6">
-              <form
-                onSubmit={handleAddToCart}
-                className="bg-slate-800 border border-slate-700 rounded-xl p-6 shadow-xl"
-              >
-                <h2 className="text-lg font-semibold text-white mb-4">Weigh-In Item Entry</h2>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
-                      Select Meat Cut
-                    </label>
-                    <select
-                      value={selectedProductId}
-                      onChange={(e) => setSelectedProductId(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2.5 text-sm text-white focus:outline-none focus:border-red-500"
-                    >
-                      {products.map((p) => (
-                        <option key={p.productID} value={p.productID}>
-                          {p.cutName} — ₱{Number(p.unitPricePerKg).toFixed(2)}/kg ({Number(p.totalStockKg).toFixed(2)} kg left)
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* Left 8 Columns: Cut Selector Grid, Weigh-in Bar & Recent Receipts */}
+            <div className="lg:col-span-8 space-y-6">
+              <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
                   <div>
-                    <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
-                      Weight (kg)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0.05"
-                      value={weightInput}
-                      onChange={(e) => setWeightInput(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2.5 text-sm text-white focus:outline-none focus:border-red-500"
-                      required
-                    />
+                    <h2 className="text-lg font-bold text-slate-900">1. Select Meat Cut</h2>
+                    <p className="text-xs text-slate-500">Tap a cut below, then enter scale weight in kilograms</p>
                   </div>
+
+                  <input
+                    type="text"
+                    value={posSearch}
+                    onChange={(e) => setPosSearch(e.target.value)}
+                    placeholder="Search cut name..."
+                    className="bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-sm text-slate-800 focus:outline-none focus:border-red-600"
+                  />
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 mt-4 pt-4 border-t border-slate-700/60">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-slate-400">Quick kg:</span>
-                    {['0.25', '0.50', '1.00', '1.50', '2.00'].map((preset) => (
+                {/* Category Filter Pills */}
+                <div className="flex flex-wrap gap-2 mb-4">
+                  {categories.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setPosCategory(cat)}
+                      className={`px-3 py-1 rounded-full text-xs font-semibold border transition-colors ${
+                        posCategory === cat
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Clickable Meat Cut Tiles */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5 max-h-72 overflow-y-auto pr-1">
+                  {filteredPosProducts.map((p) => {
+                    const isSelected = String(p.productID) === String(selectedProductId);
+                    const outOfStock = Number(p.totalStockKg) <= 0;
+                    return (
                       <button
-                        key={preset}
+                        key={p.productID}
                         type="button"
-                        onClick={() => setWeightInput(preset)}
-                        className="bg-slate-700 hover:bg-slate-600 text-slate-200 px-2.5 py-1 rounded text-xs"
+                        disabled={outOfStock}
+                        onClick={() => setSelectedProductId(String(p.productID))}
+                        className={`text-left p-3 rounded-xl border transition-all ${
+                          outOfStock
+                            ? 'bg-slate-50 border-slate-200 opacity-50 cursor-not-allowed'
+                            : isSelected
+                            ? 'bg-red-50 border-red-600 ring-2 ring-red-600/20'
+                            : 'bg-white border-slate-200 hover:border-slate-300 hover:bg-slate-50'
+                        }`}
                       >
-                        {preset} kg
+                        <div className="flex items-center justify-between gap-1 mb-1">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                            {p.category}
+                          </span>
+                          <span
+                            className={`text-[11px] font-semibold ${
+                              outOfStock
+                                ? 'text-red-600'
+                                : Number(p.totalStockKg) <= 5
+                                ? 'text-amber-600'
+                                : 'text-slate-500'
+                            }`}
+                          >
+                            {Number(p.totalStockKg).toFixed(1)} kg
+                          </span>
+                        </div>
+                        <p className="font-bold text-slate-900 text-sm truncate">{p.cutName}</p>
+                        <p className="text-emerald-700 font-extrabold text-sm mt-1">
+                          ₱{Number(p.unitPricePerKg).toFixed(2)}
+                          <span className="text-xs font-normal text-slate-500">/kg</span>
+                        </p>
                       </button>
-                    ))}
-                  </div>
-
-                  <button
-                    type="submit"
-                    className="bg-red-600 hover:bg-red-500 text-white font-semibold px-5 py-2 rounded-lg text-sm transition-colors"
-                  >
-                    + Add to Order
-                  </button>
+                    );
+                  })}
                 </div>
-              </form>
 
-              {lastReceipt && (
-                <div className="bg-slate-800/80 border border-emerald-500/30 rounded-xl p-5">
-                  <div className="flex justify-between items-center mb-3">
-                    <h3 className="text-sm font-semibold text-emerald-400">
-                      Official Receipt — Transaction #{lastReceipt.transactionID}
-                    </h3>
-                    <span className="text-xs text-slate-400">{lastReceipt.paymentType}</span>
-                  </div>
-                  <div className="space-y-1.5 text-xs text-slate-300 border-t border-slate-700 pt-3">
-                    {lastReceipt.lineItems.map((li) => (
-                      <div key={li.lineItemID} className="flex justify-between">
-                        <span>
-                          {li.cutName} ({li.itemWeight} kg @ ₱{Number(li.unitPriceAtSale).toFixed(2)}/kg) —{' '}
-                          <span className="text-slate-400">Batch #{li.batchID}</span>
+                {/* Weigh-In Scale Entry Form */}
+                <form
+                  onSubmit={handleAddToCart}
+                  className="mt-5 pt-5 border-t border-slate-200 bg-slate-50 -mx-6 -mb-6 p-6 rounded-b-2xl"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+                    <div className="flex-1">
+                      <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1">
+                        2. Scale Weight (kg) for{' '}
+                        <span className="text-red-700">
+                          {selectedProductObj ? selectedProductObj.cutName : 'Selected Cut'}
                         </span>
-                        <span className="font-medium text-white">₱{Number(li.subtotal).toFixed(2)}</span>
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0.05"
+                          value={weightInput}
+                          onChange={(e) => setWeightInput(e.target.value)}
+                          className="w-32 bg-white border border-slate-300 rounded-xl px-3.5 py-2.5 text-base font-bold text-slate-900 focus:outline-none focus:border-red-600"
+                          required
+                        />
+                        <div className="flex flex-wrap gap-1.5">
+                          {['0.25', '0.50', '1.00', '1.50', '2.00'].map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => setWeightInput(preset)}
+                              className="bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-semibold px-2.5 py-2 rounded-lg text-xs"
+                            >
+                              {preset} kg
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                    ))}
-                  </div>
-                  <div className="flex justify-between items-center border-t border-slate-700 mt-3 pt-2.5 text-sm font-bold text-white">
-                    <span>Total Paid</span>
-                    <span className="text-emerald-400">₱{Number(lastReceipt.totalAmount).toFixed(2)}</span>
-                  </div>
-                </div>
-              )}
+                    </div>
 
-              <div className="bg-slate-800 border border-slate-700 rounded-xl overflow-hidden shadow-xl">
-                <div className="px-5 py-3.5 border-b border-slate-700 flex justify-between items-center">
-                  <h3 className="text-sm font-semibold text-white">Recent Sales Log</h3>
-                  <span className="text-xs text-slate-400">Locked Historical Prices</span>
+                    <button
+                      type="submit"
+                      className="bg-red-700 hover:bg-red-800 text-white font-bold px-6 py-3 rounded-xl text-sm shadow-sm transition-colors"
+                    >
+                      + Add to Order
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+              {/* Recent Sales Log with Clickable Receipt Review & Reprint */}
+              <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs">
+                <div className="px-6 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">Recent Sales &amp; Receipt References</h3>
+                    <p className="text-xs text-slate-500">Click any receipt row to review line items or reprint</p>
+                  </div>
+                  <input
+                    type="text"
+                    value={receiptSearch}
+                    onChange={(e) => setReceiptSearch(e.target.value)}
+                    placeholder="Search Ref # (e.g. JDS-...)"
+                    className="bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-800 focus:outline-none focus:border-red-600"
+                  />
                 </div>
-                {salesHistory.length === 0 ? (
-                  <p className="p-5 text-sm text-slate-400">No sales recorded yet.</p>
+                {filteredSales.length === 0 ? (
+                  <p className="p-6 text-sm text-slate-500">No matching receipts found.</p>
                 ) : (
-                  <table className="w-full text-left text-sm">
-                    <thead>
-                      <tr className="bg-slate-950/50 text-slate-400 text-xs uppercase border-b border-slate-700">
-                        <th className="py-2.5 px-4">Receipt #</th>
-                        <th className="py-2.5 px-4">Date &amp; Time</th>
-                        <th className="py-2.5 px-4">Payment</th>
-                        <th className="py-2.5 px-4 text-right">Total</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-700/60">
-                      {salesHistory.map((s) => (
-                        <tr key={s.transactionID}>
-                          <td className="py-2.5 px-4 font-medium text-white">#{s.transactionID}</td>
-                          <td className="py-2.5 px-4 text-slate-400 text-xs">
-                            {new Date(s.transactionDate).toLocaleString()}
-                          </td>
-                          <td className="py-2.5 px-4 text-slate-300">{s.paymentType}</td>
-                          <td className="py-2.5 px-4 text-right font-semibold text-emerald-400">
-                            ₱{Number(s.totalAmount).toFixed(2)}
-                          </td>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead>
+                        <tr className="bg-slate-50 text-slate-500 text-xs uppercase tracking-wider border-b border-slate-200">
+                          <th className="py-3 px-6">Receipt Reference #</th>
+                          <th className="py-3 px-4">Date &amp; Time</th>
+                          <th className="py-3 px-4">Payment</th>
+                          <th className="py-3 px-4 text-right">Total Paid</th>
+                          <th className="py-3 px-6 text-right">Receipt</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredSales.map((s) => (
+                          <tr
+                            key={s.transactionID}
+                            onClick={() => handleOpenReceipt(s.transactionID)}
+                            className="hover:bg-red-50/60 cursor-pointer transition-colors group"
+                          >
+                            <td className="py-3 px-6 font-mono font-bold text-slate-900 group-hover:text-red-700">
+                              {s.referenceNumber || `#${s.transactionID}`}
+                            </td>
+                            <td className="py-3 px-4 text-slate-500 text-xs">
+                              {new Date(s.transactionDate).toLocaleString()}
+                            </td>
+                            <td className="py-3 px-4">
+                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-semibold bg-slate-100 text-slate-700">
+                                {s.paymentType}
+                              </span>
+                              {s.paymentReference && (
+                                <span className="block text-[11px] text-slate-400 font-mono mt-0.5">
+                                  Ref: {s.paymentReference}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-emerald-700">
+                              ₱{Number(s.totalAmount).toFixed(2)}
+                            </td>
+                            <td className="py-3 px-6 text-right">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenReceipt(s.transactionID);
+                                }}
+                                disabled={loadingReceiptId === s.transactionID}
+                                className="bg-white group-hover:bg-red-700 text-slate-700 group-hover:text-white border border-slate-300 group-hover:border-red-700 px-3 py-1 rounded-lg text-xs font-semibold transition-colors"
+                              >
+                                {loadingReceiptId === s.transactionID ? 'Loading...' : 'Review / Reprint'}
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 )}
               </div>
             </div>
 
-            <div className="bg-slate-800 border border-slate-700 rounded-xl p-6 shadow-xl flex flex-col justify-between h-fit">
-              <div>
-                <h2 className="text-lg font-semibold text-white border-b border-slate-700 pb-3 mb-4">
-                  Current Order
-                </h2>
+            {/* Right 4 Columns: Customer Order Cart */}
+            <div className="lg:col-span-4">
+              <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs sticky top-24">
+                <div className="flex items-center justify-between border-b border-slate-200 pb-3.5 mb-4">
+                  <h2 className="text-lg font-bold text-slate-900">Current Order</h2>
+                  <span className="bg-slate-100 text-slate-700 text-xs font-bold px-2.5 py-1 rounded-full">
+                    {cart.length} {cart.length === 1 ? 'item' : 'items'}
+                  </span>
+                </div>
 
                 {cart.length === 0 ? (
-                  <p className="text-slate-400 text-sm py-8 text-center">
-                    No meat cuts weighed in yet.
-                  </p>
+                  <div className="py-10 text-center border-2 border-dashed border-slate-200 rounded-xl mb-5">
+                    <p className="text-slate-500 text-sm font-medium">Cart is empty</p>
+                    <p className="text-slate-400 text-xs mt-1">Select a meat cut and weight to begin</p>
+                  </div>
                 ) : (
-                  <div className="space-y-3 mb-6">
+                  <div className="space-y-2.5 mb-5 max-h-72 overflow-y-auto pr-1">
                     {cart.map((item) => (
                       <div
                         key={item.productID}
-                        className="flex items-start justify-between bg-slate-900/70 p-3 rounded-lg border border-slate-700/60"
+                        className="flex items-start justify-between bg-slate-50 p-3 rounded-xl border border-slate-200"
                       >
                         <div>
-                          <p className="font-medium text-white text-sm">{item.cutName}</p>
-                          <p className="text-xs text-slate-400">
+                          <p className="font-bold text-slate-900 text-sm">{item.cutName}</p>
+                          <p className="text-xs text-slate-500 mt-0.5">
                             {item.itemWeight} kg × ₱{item.unitPricePerKg.toFixed(2)}/kg
                           </p>
                         </div>
                         <div className="text-right">
-                          <p className="font-semibold text-emerald-400 text-sm">
+                          <p className="font-bold text-emerald-700 text-sm">
                             ₱{item.subtotal.toFixed(2)}
                           </p>
                           <button
                             onClick={() => removeFromCart(item.productID)}
-                            className="text-xs text-red-400 hover:text-red-300 mt-1"
+                            className="text-xs font-semibold text-red-600 hover:text-red-800 mt-1"
                           >
                             Remove
                           </button>
@@ -550,137 +811,178 @@ export default function App() {
                     ))}
                   </div>
                 )}
-              </div>
 
-              <div className="border-t border-slate-700 pt-4 space-y-4">
-                <div>
-                  <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
-                    Payment Method
-                  </label>
-                  <select
-                    value={paymentType}
-                    onChange={(e) => setPaymentType(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                <div className="border-t border-slate-200 pt-4 space-y-4">
+                  <div>
+                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                      Payment Method
+                    </label>
+                    <select
+                      value={paymentType}
+                      onChange={(e) => setPaymentType(e.target.value)}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-sm font-semibold text-slate-800"
+                    >
+                      <option value="Cash">Cash</option>
+                      <option value="GCash">GCash</option>
+                      <option value="Maya">Maya</option>
+                    </select>
+                  </div>
+
+                  {paymentType !== 'Cash' && (
+                    <div>
+                      <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                        {paymentType} Reference No. (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={paymentReference}
+                        onChange={(e) => setPaymentReference(e.target.value)}
+                        placeholder={`Enter ${paymentType} Ref #`}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-sm text-slate-800"
+                      />
+                    </div>
+                  )}
+
+                  <div className="bg-slate-900 text-white rounded-xl p-4 flex justify-between items-center">
+                    <span className="text-sm font-medium text-slate-300">Total Amount Due</span>
+                    <span className="text-2xl font-extrabold text-emerald-400">
+                      ₱{cartTotal.toFixed(2)}
+                    </span>
+                  </div>
+
+                  <button
+                    onClick={handleCheckout}
+                    disabled={cart.length === 0 || checkingOut}
+                    className="w-full bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-bold py-3.5 rounded-xl transition-colors shadow-sm"
                   >
-                    <option value="Cash">Cash</option>
-                    <option value="GCash">GCash</option>
-                    <option value="Maya">Maya</option>
-                  </select>
+                    {checkingOut ? 'Issuing Receipt...' : 'Complete Sale & Issue Receipt'}
+                  </button>
                 </div>
-
-                <div className="flex justify-between items-center text-lg font-bold">
-                  <span className="text-slate-300">Total Due</span>
-                  <span className="text-emerald-400">₱{cartTotal.toFixed(2)}</span>
-                </div>
-
-                <button
-                  onClick={handleCheckout}
-                  disabled={cart.length === 0 || checkingOut}
-                  className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:text-slate-500 text-white font-semibold py-3 rounded-xl transition-colors shadow-lg"
-                >
-                  {checkingOut ? 'Processing FIFO Stock...' : 'Complete Sale'}
-                </button>
               </div>
             </div>
           </div>
         ) : activeTab === 'prices' ? (
-          /* ================= PRICE & STOCK BOARD VIEW ================= */
-          <div className="bg-slate-800 border border-slate-700 rounded-xl overflow-hidden shadow-xl">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-slate-950/60 text-slate-400 text-xs uppercase tracking-wider border-b border-slate-700">
-                  <th className="py-3.5 px-4">Meat Cut</th>
-                  <th className="py-3.5 px-4">Category</th>
-                  <th className="py-3.5 px-4">Stock (kg)</th>
-                  <th className="py-3.5 px-4">Price / kg</th>
-                  <th className="py-3.5 px-4 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-700/60 text-sm">
-                {products.map((item) => (
-                  <tr key={item.productID} className="hover:bg-slate-700/30 transition-colors">
-                    <td className="py-3.5 px-4 font-medium text-white">{item.cutName}</td>
-                    <td className="py-3.5 px-4">
-                      <span className="bg-slate-700 text-slate-300 px-2.5 py-0.5 rounded-full text-xs">
-                        {item.category}
-                      </span>
-                    </td>
-                    <td className="py-3.5 px-4 text-slate-300">
-                      {Number(item.totalStockKg).toFixed(2)} kg
-                    </td>
-                    <td className="py-3.5 px-4 font-semibold text-emerald-400">
-                      {editingId === item.productID ? (
-                        <div className="flex items-center gap-1">
-                          <span>₱</span>
-                          <input
-                            type="number"
-                            step="0.01"
-                            value={newPrice}
-                            onChange={(e) => setNewPrice(e.target.value)}
-                            className="w-24 bg-slate-900 border border-red-500 rounded px-2 py-1 text-white focus:outline-none"
-                            autoFocus
-                          />
-                        </div>
-                      ) : (
-                        `₱${Number(item.unitPricePerKg).toFixed(2)}`
-                      )}
-                    </td>
-                    <td className="py-3.5 px-4 text-right">
-                      {editingId === item.productID ? (
-                        <div className="inline-flex gap-2">
-                          <button
-                            onClick={() => savePrice(item)}
-                            className="bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1 rounded-md text-xs font-semibold"
-                          >
-                            Save
-                          </button>
-                          <button
-                            onClick={() => setEditingId(null)}
-                            className="bg-slate-600 hover:bg-slate-500 text-white px-3 py-1 rounded-md text-xs"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          onClick={() => startEditing(item)}
-                          className="bg-slate-700 hover:bg-red-600 text-slate-200 hover:text-white px-3 py-1 rounded-md text-xs font-medium transition-colors"
-                        >
-                          Change Price
-                        </button>
-                      )}
-                    </td>
+          /* ================= PRICE & CATALOG BOARD VIEW ================= */
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs">
+            <div className="p-6 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">Meat Cut Catalog &amp; Live Pricing</h2>
+                <p className="text-xs text-slate-500">
+                  Add new meat cuts or adjust daily ₱/kg prices anytime without altering past receipts
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <input
+                  type="text"
+                  value={boardSearch}
+                  onChange={(e) => setBoardSearch(e.target.value)}
+                  placeholder="Filter cuts..."
+                  className="bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2 text-sm text-slate-800 focus:outline-none focus:border-red-600"
+                />
+                <button
+                  onClick={() => setShowNewCutModal(true)}
+                  className="bg-red-700 hover:bg-red-800 text-white font-bold px-4 py-2 rounded-xl text-sm shadow-xs transition-colors"
+                >
+                  + Add New Meat Cut
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 text-slate-500 text-xs uppercase tracking-wider border-b border-slate-200">
+                    <th className="py-3.5 px-6">Meat Cut</th>
+                    <th className="py-3.5 px-4">Category</th>
+                    <th className="py-3.5 px-4">Available Stock</th>
+                    <th className="py-3.5 px-4">Unit Price / kg</th>
+                    <th className="py-3.5 px-6 text-right">Action</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-sm">
+                  {filteredBoardProducts.map((item) => (
+                    <tr key={item.productID} className="hover:bg-slate-50/80 transition-colors">
+                      <td className="py-3.5 px-6 font-bold text-slate-900">{item.cutName}</td>
+                      <td className="py-3.5 px-4">
+                        <span className="bg-slate-100 text-slate-700 border border-slate-200 px-2.5 py-0.5 rounded-md text-xs font-semibold">
+                          {item.category}
+                        </span>
+                      </td>
+                      <td className="py-3.5 px-4">{getStockStatusBadge(item.totalStockKg)}</td>
+                      <td className="py-3.5 px-4 font-extrabold text-emerald-700">
+                        {editingId === item.productID ? (
+                          <div className="flex items-center gap-1">
+                            <span className="text-slate-600">₱</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              value={newPrice}
+                              onChange={(e) => setNewPrice(e.target.value)}
+                              className="w-28 bg-white border-2 border-red-600 rounded-lg px-2.5 py-1 text-slate-900 font-bold focus:outline-none"
+                              autoFocus
+                            />
+                          </div>
+                        ) : (
+                          `₱${Number(item.unitPricePerKg).toFixed(2)}`
+                        )}
+                      </td>
+                      <td className="py-3.5 px-6 text-right">
+                        {editingId === item.productID ? (
+                          <div className="inline-flex gap-2">
+                            <button
+                              onClick={() => savePrice(item)}
+                              className="bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-1.5 rounded-lg text-xs font-bold"
+                            >
+                              Save Price
+                            </button>
+                            <button
+                              onClick={() => setEditingId(null)}
+                              className="bg-slate-200 hover:bg-slate-300 text-slate-700 px-3 py-1.5 rounded-lg text-xs font-semibold"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            onClick={() => startEditing(item)}
+                            className="bg-white hover:bg-red-50 text-slate-700 hover:text-red-700 border border-slate-300 hover:border-red-300 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors"
+                          >
+                            Edit Price
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         ) : (
           /* ================= STORE MANAGER: BATCHES & SPOILAGE VIEW ================= */
           <div className="space-y-6">
-            {/* Top Forms Grid: Log New Delivery + Record Spoilage */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               {/* Form 1: Log Incoming Delivery Batch */}
               <form
                 onSubmit={handleAddBatch}
-                className="bg-slate-800 border border-slate-700 rounded-xl p-6 shadow-xl space-y-4"
+                className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs space-y-4"
               >
                 <div>
-                  <h2 className="text-lg font-semibold text-white">Log Incoming Batch Delivery</h2>
-                  <p className="text-xs text-slate-400">
-                    Adds new stock into FIFO queue ordered by expiration date.
+                  <h2 className="text-lg font-bold text-slate-900">Restock Existing Cut (New Batch)</h2>
+                  <p className="text-xs text-slate-500">
+                    Adds incoming supplier delivery weight into the FIFO expiration queue.
                   </p>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
+                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
                       Meat Cut
                     </label>
                     <select
                       value={batchProductId}
                       onChange={(e) => setBatchProductId(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-sm font-medium text-slate-800"
                     >
                       {products.map((p) => (
                         <option key={p.productID} value={p.productID}>
@@ -691,7 +993,7 @@ export default function App() {
                   </div>
 
                   <div>
-                    <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
+                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
                       Delivered Weight (kg)
                     </label>
                     <input
@@ -700,33 +1002,33 @@ export default function App() {
                       min="0.1"
                       value={batchWeight}
                       onChange={(e) => setBatchWeight(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-sm font-bold text-slate-900"
                       required
                     />
                   </div>
 
                   <div>
-                    <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
+                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
                       Received Date
                     </label>
                     <input
                       type="date"
                       value={batchReceivedDate}
                       onChange={(e) => setBatchReceivedDate(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-sm text-slate-800"
                       required
                     />
                   </div>
 
                   <div>
-                    <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
+                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
                       Expiration Date
                     </label>
                     <input
                       type="date"
                       value={batchExpirationDate}
                       onChange={(e) => setBatchExpirationDate(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-sm text-slate-800"
                       required
                     />
                   </div>
@@ -734,33 +1036,33 @@ export default function App() {
 
                 <button
                   type="submit"
-                  className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2.5 rounded-lg text-sm transition-colors"
+                  className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2.5 rounded-xl text-sm transition-colors"
                 >
                   + Add Stock Batch
                 </button>
               </form>
 
-              {/* Form 2: Record Spoilage / Wastage */}
+              {/* Form 2: Record Spoilage */}
               <form
                 onSubmit={handleLogSpoilage}
-                className="bg-slate-800 border border-slate-700 rounded-xl p-6 shadow-xl space-y-4"
+                className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs space-y-4"
               >
                 <div>
-                  <h2 className="text-lg font-semibold text-white">Record Spoilage / Wastage</h2>
-                  <p className="text-xs text-slate-400">
-                    Deducts spoiled weight directly from the selected batch and logs accountability.
+                  <h2 className="text-lg font-bold text-slate-900">Record Spoilage / Wastage</h2>
+                  <p className="text-xs text-slate-500">
+                    Deducts spoiled or trimmed weight from a specific batch and logs accountability.
                   </p>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
+                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
                       Target Batch
                     </label>
                     <select
                       value={spoilageBatchId}
                       onChange={(e) => setSpoilageBatchId(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-sm font-medium text-slate-800"
                     >
                       {batches.map((b) => (
                         <option key={b.batchID} value={b.batchID}>
@@ -771,7 +1073,7 @@ export default function App() {
                   </div>
 
                   <div>
-                    <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
+                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
                       Spoiled Weight (kg)
                     </label>
                     <input
@@ -780,14 +1082,14 @@ export default function App() {
                       min="0.05"
                       value={spoilageWeight}
                       onChange={(e) => setSpoilageWeight(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-sm font-bold text-slate-900"
                       required
                     />
                   </div>
                 </div>
 
                 <div>
-                  <label className="block text-xs uppercase tracking-wider text-slate-400 mb-1.5">
+                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
                     Reason
                   </label>
                   <input
@@ -795,7 +1097,7 @@ export default function App() {
                     value={spoilageReason}
                     onChange={(e) => setSpoilageReason(e.target.value)}
                     placeholder="e.g., Expired / Past shelf life, Trimming loss"
-                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white"
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-sm text-slate-800"
                     required
                   />
                 </div>
@@ -803,7 +1105,7 @@ export default function App() {
                 <button
                   type="submit"
                   disabled={batches.length === 0}
-                  className="w-full bg-red-600 hover:bg-red-500 disabled:bg-slate-700 text-white font-semibold py-2.5 rounded-lg text-sm transition-colors"
+                  className="w-full bg-red-700 hover:bg-red-800 disabled:bg-slate-200 text-white font-bold py-2.5 rounded-xl text-sm transition-colors"
                 >
                   Log Spoilage Deduction
                 </button>
@@ -811,82 +1113,307 @@ export default function App() {
             </div>
 
             {/* Active FIFO Batches Table */}
-            <div className="bg-slate-800 border border-slate-700 rounded-xl overflow-hidden shadow-xl">
-              <div className="px-5 py-3.5 border-b border-slate-700 flex justify-between items-center">
-                <h3 className="text-sm font-semibold text-white">Active Inventory Batches (FIFO Queue)</h3>
-                <span className="text-xs text-slate-400">Oldest expiration date sells first</span>
+            <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs">
+              <div className="px-6 py-4 border-b border-slate-200 flex justify-between items-center">
+                <h3 className="text-base font-bold text-slate-900">Active Inventory Batches (FIFO Queue)</h3>
+                <span className="text-xs text-slate-500 font-medium">Earliest expiration sells first</span>
               </div>
-              <table className="w-full text-left text-sm">
-                <thead>
-                  <tr className="bg-slate-950/60 text-slate-400 text-xs uppercase border-b border-slate-700">
-                    <th className="py-3 px-4">Batch #</th>
-                    <th className="py-3 px-4">Meat Cut</th>
-                    <th className="py-3 px-4">Remaining (kg)</th>
-                    <th className="py-3 px-4">Received</th>
-                    <th className="py-3 px-4">Expiration</th>
-                    <th className="py-3 px-4 text-right">Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-700/60">
-                  {batches.map((b) => (
-                    <tr key={b.batchID} className="hover:bg-slate-700/30">
-                      <td className="py-3 px-4 font-semibold text-white">#{b.batchID}</td>
-                      <td className="py-3 px-4 text-slate-200">{b.cutName}</td>
-                      <td className="py-3 px-4 font-medium text-emerald-400">
-                        {Number(b.availableWeightKg).toFixed(2)} kg
-                      </td>
-                      <td className="py-3 px-4 text-slate-400 text-xs">{formatDate(b.receivedDate)}</td>
-                      <td className="py-3 px-4 text-slate-300 text-xs">{formatDate(b.expirationDate)}</td>
-                      <td className="py-3 px-4 text-right">{getExpiryBadge(b.expirationDate)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {/* Recent Spoilage Audit Log */}
-            <div className="bg-slate-800 border border-slate-700 rounded-xl overflow-hidden shadow-xl">
-              <div className="px-5 py-3.5 border-b border-slate-700">
-                <h3 className="text-sm font-semibold text-white">Spoilage &amp; Wastage Audit Log</h3>
-              </div>
-              {spoilageLogs.length === 0 ? (
-                <p className="p-5 text-sm text-slate-400">No spoilage incidents logged yet.</p>
-              ) : (
+              <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead>
-                    <tr className="bg-slate-950/60 text-slate-400 text-xs uppercase border-b border-slate-700">
-                      <th className="py-3 px-4">Log #</th>
-                      <th className="py-3 px-4">Batch &amp; Cut</th>
-                      <th className="py-3 px-4">Weight Lost</th>
-                      <th className="py-3 px-4">Reason</th>
-                      <th className="py-3 px-4">Logged By</th>
-                      <th className="py-3 px-4 text-right">Timestamp</th>
+                    <tr className="bg-slate-50 text-slate-500 text-xs uppercase border-b border-slate-200">
+                      <th className="py-3 px-6">Batch #</th>
+                      <th className="py-3 px-4">Meat Cut</th>
+                      <th className="py-3 px-4">Remaining (kg)</th>
+                      <th className="py-3 px-4">Received</th>
+                      <th className="py-3 px-4">Expiration</th>
+                      <th className="py-3 px-6 text-right">Shelf Life</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-700/60">
-                    {spoilageLogs.map((log) => (
-                      <tr key={log.spoilageID}>
-                        <td className="py-3 px-4 font-medium text-white">#{log.spoilageID}</td>
-                        <td className="py-3 px-4 text-slate-200">
-                          Batch #{log.batchID} ({log.cutName})
+                  <tbody className="divide-y divide-slate-100">
+                    {batches.map((b) => (
+                      <tr key={b.batchID} className="hover:bg-slate-50">
+                        <td className="py-3 px-6 font-bold text-slate-900">#{b.batchID}</td>
+                        <td className="py-3 px-4 font-medium text-slate-800">{b.cutName}</td>
+                        <td className="py-3 px-4 font-bold text-emerald-700">
+                          {Number(b.availableWeightKg).toFixed(2)} kg
                         </td>
-                        <td className="py-3 px-4 font-semibold text-red-400">
-                          -{Number(log.weightKg).toFixed(2)} kg
+                        <td className="py-3 px-4 text-slate-500 text-xs">{formatDate(b.receivedDate)}</td>
+                        <td className="py-3 px-4 text-slate-700 text-xs font-medium">
+                          {formatDate(b.expirationDate)}
                         </td>
-                        <td className="py-3 px-4 text-slate-300">{log.reason}</td>
-                        <td className="py-3 px-4 text-slate-400 text-xs">{log.loggedByName}</td>
-                        <td className="py-3 px-4 text-right text-slate-400 text-xs">
-                          {new Date(log.loggedAt).toLocaleString()}
-                        </td>
+                        <td className="py-3 px-6 text-right">{getExpiryBadge(b.expirationDate)}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
+              </div>
+            </div>
+
+            {/* Spoilage Audit Log */}
+            <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs">
+              <div className="px-6 py-4 border-b border-slate-200">
+                <h3 className="text-base font-bold text-slate-900">Spoilage &amp; Wastage Audit Log</h3>
+              </div>
+              {spoilageLogs.length === 0 ? (
+                <p className="p-6 text-sm text-slate-500">No spoilage incidents logged yet.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead>
+                      <tr className="bg-slate-50 text-slate-500 text-xs uppercase border-b border-slate-200">
+                        <th className="py-3 px-6">Log #</th>
+                        <th className="py-3 px-4">Batch &amp; Cut</th>
+                        <th className="py-3 px-4">Weight Lost</th>
+                        <th className="py-3 px-4">Reason</th>
+                        <th className="py-3 px-4">Logged By</th>
+                        <th className="py-3 px-6 text-right">Timestamp</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {spoilageLogs.map((log) => (
+                        <tr key={log.spoilageID}>
+                          <td className="py-3 px-6 font-bold text-slate-900">#{log.spoilageID}</td>
+                          <td className="py-3 px-4 text-slate-800">
+                            Batch #{log.batchID} ({log.cutName})
+                          </td>
+                          <td className="py-3 px-4 font-bold text-red-700">
+                            -{Number(log.weightKg).toFixed(2)} kg
+                          </td>
+                          <td className="py-3 px-4 text-slate-600">{log.reason}</td>
+                          <td className="py-3 px-4 text-slate-500 text-xs">{log.loggedByName}</td>
+                          <td className="py-3 px-6 text-right text-slate-500 text-xs">
+                            {new Date(log.loggedAt).toLocaleString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               )}
             </div>
           </div>
         )}
-      </div>
+      </main>
+
+      {/* ================= MODAL 1: ADD NEW MEAT CUT ================= */}
+      {showNewCutModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-6 shadow-xl">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3 mb-4">
+              <h3 className="text-lg font-bold text-slate-900">Add New Meat Cut</h3>
+              <button
+                onClick={() => setShowNewCutModal(false)}
+                className="text-slate-400 hover:text-slate-700 text-sm font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateNewCut} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Meat Cut Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g., Pork Ribs, Tenderloin, Sisig Cut"
+                  value={newCutForm.cutName}
+                  onChange={(e) => setNewCutForm({ ...newCutForm, cutName: e.target.value })}
+                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:border-red-600"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1">
+                    Category *
+                  </label>
+                  <select
+                    value={newCutForm.category}
+                    onChange={(e) => setNewCutForm({ ...newCutForm, category: e.target.value })}
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-900"
+                  >
+                    <option value="Pork">Pork</option>
+                    <option value="Offal">Offal</option>
+                    <option value="Beef">Beef</option>
+                    <option value="Chicken">Chicken</option>
+                    <option value="Processed">Processed</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1">
+                    Price per kg (₱) *
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="1"
+                    required
+                    placeholder="250.00"
+                    value={newCutForm.unitPricePerKg}
+                    onChange={(e) => setNewCutForm({ ...newCutForm, unitPricePerKg: e.target.value })}
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm font-bold text-slate-900 focus:outline-none focus:border-red-600"
+                  />
+                </div>
+              </div>
+
+              <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-3">
+                <p className="text-xs font-bold text-slate-700">Optional Opening Batch Stock</p>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                      Initial Weight (kg)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      placeholder="0.00"
+                      value={newCutForm.initialWeightKg}
+                      onChange={(e) => setNewCutForm({ ...newCutForm, initialWeightKg: e.target.value })}
+                      className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                      Expiration Date
+                    </label>
+                    <input
+                      type="date"
+                      value={newCutForm.expirationDate}
+                      onChange={(e) => setNewCutForm({ ...newCutForm, expirationDate: e.target.value })}
+                      className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowNewCutModal(false)}
+                  className="px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-100"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingCut}
+                  className="bg-red-700 hover:bg-red-800 text-white font-bold px-5 py-2.5 rounded-xl text-sm shadow-xs"
+                >
+                  {creatingCut ? 'Saving...' : 'Create Meat Cut'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL 2: OFFICIAL RECEIPT (REVIEW & REPRINT) ================= */}
+      {activeReceipt && (
+        <div
+          onClick={() => setActiveReceipt(null)}
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            id="printable-receipt"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-6 shadow-2xl"
+          >
+            <div className="text-center border-b border-dashed border-slate-300 pb-4">
+              {activeReceipt.isReprint ? (
+                <span className="inline-block bg-amber-100 text-amber-800 border border-amber-300 text-xs font-bold px-3 py-1 rounded-full mb-2">
+                  REPRINT COPY
+                </span>
+              ) : (
+                <span className="inline-block bg-emerald-100 text-emerald-800 text-xs font-bold px-3 py-1 rounded-full mb-2">
+                  PAYMENT CONFIRMED
+                </span>
+              )}
+
+              <h3 className="text-xl font-extrabold text-slate-900">JD&apos;s Meatshop</h3>
+              <p className="text-xs text-slate-500">Official Customer Sales Receipt</p>
+
+              <div className="mt-3 bg-slate-100 border border-slate-200 rounded-xl py-2 px-3">
+                <p className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
+                  Receipt Reference No.
+                </p>
+                <p className="text-base font-mono font-extrabold text-slate-900 select-all">
+                  {activeReceipt.referenceNumber}
+                </p>
+              </div>
+            </div>
+
+            <div className="py-3 border-b border-dashed border-slate-300 text-xs text-slate-600 space-y-1">
+              <div className="flex justify-between">
+                <span>Date &amp; Time:</span>
+                <span className="font-medium text-slate-900">
+                  {new Date(activeReceipt.transactionDate).toLocaleString()}
+                </span>
+              </div>
+              {activeReceipt.cashierName && (
+                <div className="flex justify-between">
+                  <span>Cashier:</span>
+                  <span className="font-medium text-slate-900">{activeReceipt.cashierName}</span>
+                </div>
+              )}
+              <div className="flex justify-between">
+                <span>Payment Method:</span>
+                <span className="font-semibold text-slate-900">{activeReceipt.paymentType}</span>
+              </div>
+              {activeReceipt.paymentReference && (
+                <div className="flex justify-between">
+                  <span>E-Wallet Ref #:</span>
+                  <span className="font-mono font-semibold text-slate-900">
+                    {activeReceipt.paymentReference}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="py-3 border-b border-dashed border-slate-300 space-y-2 text-xs max-h-56 overflow-y-auto">
+              {activeReceipt.lineItems?.map((li) => (
+                <div key={li.lineItemID} className="flex justify-between items-start">
+                  <div>
+                    <p className="font-bold text-slate-900">{li.cutName}</p>
+                    <p className="text-slate-500">
+                      {li.itemWeight} kg × ₱{Number(li.unitPriceAtSale).toFixed(2)}/kg (Batch #{li.batchID})
+                    </p>
+                  </div>
+                  <span className="font-bold text-slate-900">₱{Number(li.subtotal).toFixed(2)}</span>
+                </div>
+              ))}
+            </div>
+
+            <div className="py-4 flex justify-between items-center">
+              <span className="text-sm font-bold text-slate-700">TOTAL PAID</span>
+              <span className="text-2xl font-extrabold text-emerald-700">
+                ₱{Number(activeReceipt.totalAmount).toFixed(2)}
+              </span>
+            </div>
+
+            <div className="flex gap-2 pt-1 no-print">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="flex-1 bg-slate-900 hover:bg-slate-800 text-white font-bold py-2.5 rounded-xl text-sm transition-colors"
+              >
+                {activeReceipt.isReprint ? 'Reprint Receipt' : 'Print Receipt'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveReceipt(null)}
+                className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold py-2.5 rounded-xl text-sm transition-colors"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

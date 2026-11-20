@@ -7,7 +7,6 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// GET /products - List all meat cuts with current price and total available stock (kg)
 app.get('/products', async (req, res) => {
   try {
     const [rows] = await pool.query(`
@@ -29,7 +28,6 @@ app.get('/products', async (req, res) => {
   }
 });
 
-// PUT /products/:id - Update a meat cut's price anytime
 app.put('/products/:id', async (req, res) => {
   const { id } = req.params;
   const { cutName, category, unitPricePerKg } = req.body;
@@ -49,8 +47,8 @@ app.put('/products/:id', async (req, res) => {
       });
     }
 
-    const updatedName = cutName || existing[0].cutName;
-    const updatedCategory = category || existing[0].category;
+    const updatedName = cutName ? cutName.trim() : existing[0].cutName;
+    const updatedCategory = category ? category.trim() : existing[0].category;
 
     await pool.query(
       'UPDATE meat_cuts SET cutName = ?, category = ?, unitPricePerKg = ? WHERE productID = ?',
@@ -69,36 +67,75 @@ app.put('/products/:id', async (req, res) => {
   }
 });
 
-// POST /products - Add a new meat cut
 app.post('/products', async (req, res) => {
-  const { cutName, category, unitPricePerKg } = req.body;
+  const { cutName, category, unitPricePerKg, initialWeightKg, expirationDate } = req.body;
   const parsedPrice = parseFloat(unitPricePerKg);
+  const parsedInitialWeight = initialWeightKg ? parseFloat(initialWeightKg) : 0;
 
-  if (!cutName || !category || isNaN(parsedPrice) || parsedPrice <= 0) {
+  if (!cutName || !cutName.trim() || !category || !category.trim() || isNaN(parsedPrice) || parsedPrice <= 0) {
     return res.status(422).json({
-      error: { code: 'VALIDATION_ERROR', message: 'cutName, category, and a positive unitPricePerKg are required.' }
+      error: { code: 'VALIDATION_ERROR', message: 'Cut name, category, and a positive price per kg are required.' }
     });
   }
 
+  if (parsedInitialWeight < 0 || isNaN(parsedInitialWeight)) {
+    return res.status(422).json({
+      error: { code: 'INVALID_WEIGHT', message: 'Initial stock weight cannot be negative.' }
+    });
+  }
+
+  const conn = await pool.getConnection();
   try {
-    const [result] = await pool.query(
+    await conn.beginTransaction();
+
+    const [duplicate] = await conn.query(
+      'SELECT productID FROM meat_cuts WHERE LOWER(cutName) = LOWER(?)',
+      [cutName.trim()]
+    );
+    if (duplicate.length > 0) {
+      await conn.rollback();
+      return res.status(409).json({
+        error: { code: 'DUPLICATE_CUT', message: `"${cutName.trim()}" already exists in the catalog.` }
+      });
+    }
+
+    const [result] = await conn.query(
       'INSERT INTO meat_cuts (cutName, category, unitPricePerKg) VALUES (?, ?, ?)',
       [cutName.trim(), category.trim(), parsedPrice.toFixed(2)]
     );
+    const productID = result.insertId;
+
+    if (parsedInitialWeight > 0) {
+      const today = new Date();
+      const receivedStr = today.toISOString().slice(0, 10);
+      const defaultExp = new Date(today);
+      defaultExp.setDate(defaultExp.getDate() + 7);
+      const expStr = expirationDate || defaultExp.toISOString().slice(0, 10);
+
+      await conn.query(
+        'INSERT INTO inventory_batches (productID, availableWeightKg, receivedDate, expirationDate) VALUES (?, ?, ?, ?)',
+        [productID, Number(parsedInitialWeight.toFixed(3)), receivedStr, expStr]
+      );
+    }
+
+    await conn.commit();
 
     res.status(201).json({
-      productID: result.insertId,
+      productID,
       cutName: cutName.trim(),
       category: category.trim(),
-      unitPricePerKg: Number(parsedPrice.toFixed(2))
+      unitPricePerKg: Number(parsedPrice.toFixed(2)),
+      totalStockKg: Number(parsedInitialWeight.toFixed(3))
     });
   } catch (err) {
+    await conn.rollback();
     console.error(err);
-    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to create product.' } });
+    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to create new meat cut.' } });
+  } finally {
+    conn.release();
   }
 });
 
-// GET /batches - List active inventory batches ordered by FIFO priority
 app.get('/batches', async (req, res) => {
   try {
     const [rows] = await pool.query(`
@@ -122,7 +159,6 @@ app.get('/batches', async (req, res) => {
   }
 });
 
-// POST /batches - Log a new incoming delivery batch
 app.post('/batches', async (req, res) => {
   const { productID, availableWeightKg, receivedDate, expirationDate } = req.body;
   const parsedWeight = parseFloat(availableWeightKg);
@@ -172,7 +208,6 @@ app.post('/batches', async (req, res) => {
   }
 });
 
-// GET /spoilage - List recent spoilage logs
 app.get('/spoilage', async (req, res) => {
   try {
     const [rows] = await pool.query(`
@@ -198,7 +233,6 @@ app.get('/spoilage', async (req, res) => {
   }
 });
 
-// POST /spoilage - Deduct spoiled/expired meat from a specific batch and log it
 app.post('/spoilage', async (req, res) => {
   const { batchID, weightKg, reason, loggedBy = 2 } = req.body;
   const parsedWeight = parseFloat(weightKg);
@@ -276,21 +310,22 @@ app.post('/spoilage', async (req, res) => {
   }
 });
 
-// GET /sales - List recent sales transactions
 app.get('/sales', async (req, res) => {
   try {
     const [sales] = await pool.query(`
       SELECT 
         s.transactionID,
+        s.referenceNumber,
         s.cashierID,
         u.username AS cashierName,
         s.transactionDate,
         s.totalAmount,
-        s.paymentType
+        s.paymentType,
+        s.paymentReference
       FROM sales_transactions s
       JOIN users u ON s.cashierID = u.userID
       ORDER BY s.transactionDate DESC, s.transactionID DESC
-      LIMIT 20
+      LIMIT 30
     `);
     res.status(200).json(sales);
   } catch (err) {
@@ -299,9 +334,61 @@ app.get('/sales', async (req, res) => {
   }
 });
 
-// POST /sales - Process POS Checkout with FIFO Stock Deduction & Locked Pricing
+app.get('/sales/:id', async (req, res) => {
+  const { id } = req.params;
+
+  try {
+    const [sales] = await pool.query(
+      `SELECT 
+        s.transactionID,
+        s.referenceNumber,
+        s.cashierID,
+        u.username AS cashierName,
+        s.transactionDate,
+        s.totalAmount,
+        s.paymentType,
+        s.paymentReference
+      FROM sales_transactions s
+      JOIN users u ON s.cashierID = u.userID
+      WHERE s.transactionID = ?`,
+      [id]
+    );
+
+    if (sales.length === 0) {
+      return res.status(404).json({
+        error: { code: 'RECEIPT_NOT_FOUND', message: `Receipt #${id} was not found.` }
+      });
+    }
+
+    const [lineItems] = await pool.query(
+      `SELECT 
+        tli.lineItemID,
+        tli.transactionID,
+        tli.productID,
+        m.cutName,
+        tli.batchID,
+        tli.itemWeight,
+        tli.unitPriceAtSale,
+        tli.subtotal
+      FROM transaction_line_items tli
+      JOIN meat_cuts m ON tli.productID = m.productID
+      WHERE tli.transactionID = ?
+      ORDER BY tli.lineItemID ASC`,
+      [id]
+    );
+
+    res.status(200).json({
+      ...sales[0],
+      lineItems
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to load receipt details.' } });
+  }
+});
+
 app.post('/sales', async (req, res) => {
-  const { cashierID = 1, paymentType = 'Cash', lineItems } = req.body;
+  const { cashierID = 1, paymentType = 'Cash', paymentReference = '', lineItems } = req.body;
 
   if (!Array.isArray(lineItems) || lineItems.length === 0) {
     return res.status(422).json({
@@ -384,11 +471,27 @@ app.post('/sales', async (req, res) => {
       }
     }
 
+    const todayStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const tempRef = `TMP-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
     const [saleResult] = await conn.query(
-      'INSERT INTO sales_transactions (cashierID, totalAmount, paymentType) VALUES (?, ?, ?)',
-      [cashierID, totalAmount.toFixed(2), paymentType]
+      'INSERT INTO sales_transactions (referenceNumber, cashierID, totalAmount, paymentType, paymentReference) VALUES (?, ?, ?, ?, ?)',
+      [
+        tempRef,
+        cashierID,
+        totalAmount.toFixed(2),
+        paymentType,
+        paymentReference && paymentReference.trim() ? paymentReference.trim() : null
+      ]
     );
+
     const transactionID = saleResult.insertId;
+    const referenceNumber = `JDS-${todayStamp}-${String(transactionID).padStart(4, '0')}`;
+
+    await conn.query(
+      'UPDATE sales_transactions SET referenceNumber = ? WHERE transactionID = ?',
+      [referenceNumber, transactionID]
+    );
 
     const recordedLineItems = [];
     for (const d of preparedDeductions) {
@@ -420,9 +523,11 @@ app.post('/sales', async (req, res) => {
 
     res.status(201).json({
       transactionID,
+      referenceNumber,
       cashierID,
       transactionDate: new Date().toISOString(),
       paymentType,
+      paymentReference: paymentReference && paymentReference.trim() ? paymentReference.trim() : null,
       totalAmount,
       lineItems: recordedLineItems
     });
