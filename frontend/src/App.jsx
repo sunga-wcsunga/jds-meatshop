@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
-const API_URL = 'http://localhost:5000';
+const API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:5001';
 
 const getTodayISO = () => new Date().toISOString().slice(0, 10);
 const getPlusDaysISO = (days) => {
@@ -9,19 +9,48 @@ const getPlusDaysISO = (days) => {
   return d.toISOString().slice(0, 10);
 };
 
+const getManilaDateISO = (date = new Date()) => {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Manila',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const fields = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${fields.year}-${fields.month}-${fields.day}`;
+};
+
+const getExpiryDateISO = (value) => {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  if (
+    date.getUTCHours() === 0 &&
+    date.getUTCMinutes() === 0 &&
+    date.getUTCSeconds() === 0 &&
+    date.getUTCMilliseconds() === 0
+  ) {
+    return date.toISOString().slice(0, 10);
+  }
+  return getManilaDateISO(date);
+};
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('pos'); // 'pos' | 'prices' | 'inventory'
   const [products, setProducts] = useState([]);
+  const [categoryNames, setCategoryNames] = useState([]);
   const [salesHistory, setSalesHistory] = useState([]);
   const [batches, setBatches] = useState([]);
   const [spoilageLogs, setSpoilageLogs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState({ type: '', text: '' });
+  const [stockWarning, setStockWarning] = useState(null);
+  const [businessDate, setBusinessDate] = useState(() => getManilaDateISO());
 
   // POS State
   const [selectedProductId, setSelectedProductId] = useState('');
   const [posSearch, setPosSearch] = useState('');
-  const [posCategory, setPosCategory] = useState('All');
+  const [posCategory, setPosCategory] = useState('__all__');
   const [weightInput, setWeightInput] = useState('1.00');
   const [paymentType, setPaymentType] = useState('Cash');
   const [paymentReference, setPaymentReference] = useState('');
@@ -33,12 +62,33 @@ export default function App() {
 
   // Price & Catalog Board State
   const [boardSearch, setBoardSearch] = useState('');
+  const [boardCategory, setBoardCategory] = useState('__all__');
   const [editingId, setEditingId] = useState(null);
   const [newPrice, setNewPrice] = useState('');
+  const [editCategory, setEditCategory] = useState('');
   const [showNewCutModal, setShowNewCutModal] = useState(false);
+  const [showCategoryModal, setShowCategoryModal] = useState(false);
+  const [categoryModalSource, setCategoryModalSource] = useState('manage');
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [categoryError, setCategoryError] = useState('');
+  const [savingCategory, setSavingCategory] = useState(false);
+  const [editingCategory, setEditingCategory] = useState(null);
+  const [categoryEditName, setCategoryEditName] = useState('');
+  const [categoryEditError, setCategoryEditError] = useState('');
+  const [savingCategoryEdit, setSavingCategoryEdit] = useState(false);
+  const [pendingCategoryDelete, setPendingCategoryDelete] = useState(null);
+  const [categoryDeleteError, setCategoryDeleteError] = useState('');
+  const [deletingCategory, setDeletingCategory] = useState(false);
+  const [pendingProductDelete, setPendingProductDelete] = useState(null);
+  const [productDeleteError, setProductDeleteError] = useState('');
+  const [deletingProduct, setDeletingProduct] = useState(false);
+  const [savingProduct, setSavingProduct] = useState(false);
+  const categorySubmitLock = useRef(false);
+  const categoryActionLock = useRef(false);
+  const productDeleteLock = useRef(false);
   const [newCutForm, setNewCutForm] = useState({
     cutName: '',
-    category: 'Pork',
+    category: '',
     unitPricePerKg: '',
     initialWeightKg: '',
     expirationDate: getPlusDaysISO(7),
@@ -50,10 +100,13 @@ export default function App() {
   const [batchWeight, setBatchWeight] = useState('10.00');
   const [batchReceivedDate, setBatchReceivedDate] = useState(getTodayISO());
   const [batchExpirationDate, setBatchExpirationDate] = useState(getPlusDaysISO(7));
+  const [addingBatch, setAddingBatch] = useState(false);
 
   const [spoilageBatchId, setSpoilageBatchId] = useState('');
   const [spoilageWeight, setSpoilageWeight] = useState('0.50');
   const [spoilageReason, setSpoilageReason] = useState('Expired / Past shelf life');
+  const [recordingSpoilage, setRecordingSpoilage] = useState(false);
+  const spoilageSubmitLock = useRef(false);
 
   const showBanner = (type, text) => {
     setBanner({ type, text });
@@ -63,17 +116,49 @@ export default function App() {
   const fetchProducts = async () => {
     try {
       const res = await fetch(`${API_URL}/products`);
+      if (!res.ok) throw new Error('Failed to fetch products');
       const data = await res.json();
       setProducts(data);
-      if (data.length > 0) {
-        setSelectedProductId((prev) => prev || String(data[0].productID));
-        setBatchProductId((prev) => prev || String(data[0].productID));
-      }
+      setSelectedProductId((previous) =>
+        data.some((product) => String(product.productID) === String(previous))
+          ? previous
+          : String(data[0]?.productID || '')
+      );
+      setBatchProductId((previous) =>
+        data.some((product) => String(product.productID) === String(previous))
+          ? previous
+          : String(data[0]?.productID || '')
+      );
     } catch {
-      showBanner('error', 'Cannot connect to backend server on port 5000.');
+      showBanner('error', 'Cannot connect to the backend server on port 5001.');
     } finally {
       setLoading(false);
     }
+  };
+
+  const fetchCategories = async () => {
+    const res = await fetch(`${API_URL}/categories`);
+    if (!res.ok) throw new Error('Failed to fetch product categories');
+    const response = await res.json();
+    if (!Array.isArray(response)) {
+      throw new Error('The categories endpoint returned an invalid response');
+    }
+    const data = response.map((category) =>
+      typeof category === 'string' ? { categoryID: '', name: category } : category
+    );
+    if (data.some((category) =>
+      typeof category.categoryID !== 'string' || typeof category.name !== 'string'
+    )) {
+      throw new Error('The categories endpoint returned an invalid response');
+    }
+    setCategoryNames(data);
+    setNewCutForm((previous) => ({
+      ...previous,
+      category: data.some((category) => category.name === previous.category)
+        ? previous.category
+        : data[0]?.name || '',
+    }));
+    return data;
   };
 
   const fetchSales = async () => {
@@ -116,6 +201,7 @@ export default function App() {
 
   const refreshAllData = () => {
     fetchProducts();
+    fetchCategories().catch(() => showBanner('error', 'Could not refresh product categories.'));
     fetchSales();
     fetchBatches();
     fetchSpoilage();
@@ -125,26 +211,38 @@ export default function App() {
     refreshAllData();
   }, []);
 
-  const categories = useMemo(() => {
-    const unique = Array.from(new Set(products.map((p) => p.category)));
-    return ['All', ...unique];
-  }, [products]);
+  useEffect(() => {
+    const timer = window.setInterval(() => setBusinessDate(getManilaDateISO()), 60000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const categoryFilters = useMemo(
+    () => [
+      { value: '__all__', label: 'All' },
+      ...categoryNames.map(({ name }) => ({ value: name, label: name })),
+    ],
+    [categoryNames]
+  );
 
   const filteredPosProducts = useMemo(() => {
     return products.filter((p) => {
-      const matchesCat = posCategory === 'All' || p.category === posCategory;
+      const matchesCat = posCategory === '__all__' || p.category === posCategory;
       const matchesQuery = p.cutName.toLowerCase().includes(posSearch.toLowerCase());
       return matchesCat && matchesQuery;
     });
   }, [products, posCategory, posSearch]);
 
-  const filteredBoardProducts = useMemo(() => {
-    return products.filter(
-      (p) =>
-        p.cutName.toLowerCase().includes(boardSearch.toLowerCase()) ||
-        p.category.toLowerCase().includes(boardSearch.toLowerCase())
-    );
-  }, [products, boardSearch]);
+  const filteredBoardProducts = useMemo(
+    () =>
+      products.filter((p) => {
+        const matchesSearch =
+          p.cutName.toLowerCase().includes(boardSearch.toLowerCase()) ||
+          p.category.toLowerCase().includes(boardSearch.toLowerCase());
+        const matchesCategory = boardCategory === '__all__' || p.category === boardCategory;
+        return matchesSearch && matchesCategory;
+      }),
+    [products, boardSearch, boardCategory]
+  );
 
   const filteredSales = useMemo(() => {
     if (!receiptSearch.trim()) return salesHistory;
@@ -156,6 +254,45 @@ export default function App() {
         s.paymentType.toLowerCase().includes(q)
     );
   }, [salesHistory, receiptSearch]);
+
+  const inventoryTotalsByProduct = useMemo(() => {
+    const totals = new Map();
+    for (const batch of batches) {
+      const expiry = getExpiryDateISO(batch.expirationDate);
+      const weight = Number(batch.availableWeightKg);
+      if (weight <= 0) continue;
+      const key = String(batch.productID);
+      const total = totals.get(key) || { sellableKg: 0, expiredKg: 0 };
+      if (!expiry || expiry < businessDate) total.expiredKg += weight;
+      else total.sellableKg += weight;
+      totals.set(key, total);
+    }
+    return totals;
+  }, [batches, businessDate]);
+
+  const getSellableStock = (product) => {
+    const inventory = inventoryTotalsByProduct.get(String(product.productID));
+    return Number(inventory?.sellableKg ?? product.totalStockKg ?? 0);
+  };
+
+  const getExpiredStock = (product) => {
+    const inventory = inventoryTotalsByProduct.get(String(product.productID));
+    return Number(inventory?.expiredKg ?? product.expiredStockKg ?? 0);
+  };
+
+  const hasProductInventory = (product) => {
+    const reportedWeight = Number(product.inventoryWeightKg);
+    const legacyWeight = Number(product.totalStockKg || 0) + Number(product.expiredStockKg || 0);
+    const batchHasWeight = batches.some((batch) => {
+      if (String(batch.productID) !== String(product.productID)) return false;
+      const weight = Number(batch.availableWeightKg);
+      return !Number.isFinite(weight) || weight !== 0;
+    });
+    return product.hasOutstandingInventory === true ||
+      (Number.isFinite(reportedWeight) && reportedWeight > 0) ||
+      legacyWeight > 0 ||
+      batchHasWeight;
+  };
 
   // --- POS HANDLERS ---
   const handleAddToCart = (e) => {
@@ -169,14 +306,33 @@ export default function App() {
       return;
     }
 
+    const sellableStock = getSellableStock(product);
+    if (sellableStock <= 0) {
+      const hasExpiredInventory = getExpiredStock(product) > 0;
+      setStockWarning({
+        title: hasExpiredInventory ? 'Stock Expired!' : 'Out of Stock',
+        message: hasExpiredInventory
+          ? 'This meat cut has expired inventory and cannot be added to the cart. Please check the inventory batches or record the stock as spoilage.'
+          : 'There is no available inventory for this meat cut.',
+      });
+      return;
+    }
+
     const alreadyInCartKg = cart
       .filter((c) => c.productID === product.productID)
       .reduce((sum, c) => sum + c.itemWeight, 0);
 
-    if (alreadyInCartKg + weight > Number(product.totalStockKg)) {
+    if (alreadyInCartKg + weight > sellableStock) {
+      if (getExpiredStock(product) > 0) {
+        setStockWarning({
+          title: 'Stock Expired!',
+          message: `This cut has only ${sellableStock.toFixed(2)} kg of unexpired inventory available. Expired stock cannot be sold.`,
+        });
+        return;
+      }
       showBanner(
         'error',
-        `Insufficient stock for ${product.cutName}. Only ${Number(product.totalStockKg).toFixed(2)} kg available.`
+        `Insufficient stock for ${product.cutName}. Only ${sellableStock.toFixed(2)} kg available.`
       );
       return;
     }
@@ -212,10 +368,30 @@ export default function App() {
     setCart((prev) => prev.filter((item) => item.productID !== productID));
   };
 
+  const updateCartWeight = (productID, nextWeight) => {
+    const weight = parseFloat(nextWeight);
+    if (Number.isNaN(weight) || weight <= 0) return;
+    setCart((prev) => prev.map((item) => {
+      if (item.productID !== productID) return item;
+      const product = products.find((p) => String(p.productID) === String(productID));
+      if (!product || weight > Number(product.totalStockKg)) return item;
+      return {
+        ...item,
+        itemWeight: Number(weight.toFixed(3)),
+        subtotal: Number((weight * Number(item.unitPricePerKg)).toFixed(2)),
+      };
+    }));
+  };
+
   const cartTotal = cart.reduce((sum, item) => sum + item.subtotal, 0);
 
   const handleCheckout = async () => {
     if (cart.length === 0) return;
+    if (paymentType !== 'Cash' && !paymentReference.trim()) {
+      showBanner('error', `Enter a ${paymentType} payment reference before completing the sale.`);
+      return;
+    }
+    if (!window.confirm(`Complete this ₱${cartTotal.toFixed(2)} sale using ${paymentType}?`)) return;
     setCheckingOut(true);
 
     try {
@@ -272,18 +448,27 @@ export default function App() {
   const startEditing = (product) => {
     setEditingId(product.productID);
     setNewPrice(product.unitPricePerKg);
+    setEditCategory(product.category);
   };
 
   const savePrice = async (product) => {
+    if (savingProduct) return;
+    const priceChanged = Number(newPrice) !== Number(product.unitPricePerKg);
+    const categoryChanged = editCategory !== product.category;
+    if (!priceChanged && !categoryChanged) {
+      setEditingId(null);
+      setEditCategory('');
+      return;
+    }
+    const update = {};
+    if (priceChanged) update.unitPricePerKg = Number(newPrice);
+    if (categoryChanged) update.category = editCategory;
+    setSavingProduct(true);
     try {
       const res = await fetch(`${API_URL}/products/${product.productID}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          cutName: product.cutName,
-          category: product.category,
-          unitPricePerKg: parseFloat(newPrice),
-        }),
+        body: JSON.stringify(update),
       });
 
       const data = await res.json();
@@ -293,15 +478,205 @@ export default function App() {
       }
 
       setEditingId(null);
-      showBanner('success', `Updated ${product.cutName} to ₱${parseFloat(newPrice).toFixed(2)}/kg`);
+      setEditCategory('');
+      showBanner('success', `Updated ${product.cutName}.`);
       fetchProducts();
+      fetchCategories().catch(() => showBanner('error', 'Product was updated, but categories could not be refreshed.'));
     } catch {
-      showBanner('error', 'Network error while saving price.');
+      showBanner('error', 'Network error while saving product changes.');
+    } finally {
+      setSavingProduct(false);
+    }
+  };
+
+  const openCategoryModal = (source = 'manage') => {
+    setCategoryModalSource(source);
+    setNewCategoryName('');
+    setCategoryError('');
+    setShowCategoryModal(true);
+  };
+
+  const handleCreateCategory = async (e) => {
+    e.preventDefault();
+    if (categorySubmitLock.current) return;
+    const name = newCategoryName.trim();
+    if (!name) {
+      setCategoryError('Please enter a category name.');
+      return;
+    }
+    if (name.length > 50) {
+      setCategoryError('Category names must be 50 characters or fewer.');
+      return;
+    }
+
+    categorySubmitLock.current = true;
+    setSavingCategory(true);
+    try {
+      const res = await fetch(`${API_URL}/categories`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setCategoryError(data.error?.message || 'Unable to save category. Please try again.');
+        return;
+      }
+      if (typeof data.name !== 'string') {
+        setCategoryError('The server returned an invalid category record.');
+        return;
+      }
+
+      const savedName = data.name;
+      const savedCategory = { categoryID: data.categoryID || '', name: savedName };
+      setCategoryNames((previous) =>
+        previous.some((category) =>
+          category.name.toLocaleLowerCase('en-US') === savedName.toLocaleLowerCase('en-US')
+        )
+          ? previous
+          : [...previous, savedCategory].sort((a, b) => a.name.localeCompare(b.name))
+      );
+      if (categoryModalSource === 'new-product') {
+        setNewCutForm((previous) => ({ ...previous, category: savedName }));
+      } else if (categoryModalSource === 'edit-product') {
+        setEditCategory(savedName);
+      }
+      setShowCategoryModal(false);
+      setNewCategoryName('');
+      setCategoryError('');
+      showBanner('success', 'Category added successfully.');
+    } catch {
+      setCategoryError('Network error while saving category.');
+    } finally {
+      categorySubmitLock.current = false;
+      setSavingCategory(false);
+    }
+  };
+
+  const openEditCategory = (category) => {
+    setEditingCategory(category);
+    setCategoryEditName(category.name);
+    setCategoryEditError('');
+  };
+
+  const handleSaveCategoryEdit = async (e) => {
+    e.preventDefault();
+    if (categoryActionLock.current || !editingCategory) return;
+    const name = categoryEditName.trim();
+    if (!name) {
+      setCategoryEditError('Please enter a category name.');
+      return;
+    }
+    if (name.length > 50) {
+      setCategoryEditError('Category names must be 50 characters or fewer.');
+      return;
+    }
+
+    categoryActionLock.current = true;
+    setSavingCategoryEdit(true);
+    try {
+      const res = await fetch(`${API_URL}/categories/${editingCategory.categoryID}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setCategoryEditError(data.error?.message || 'Unable to update category.');
+        return;
+      }
+
+      const oldName = editingCategory.name;
+      setCategoryNames((previous) =>
+        previous
+          .map((category) => category.categoryID === data.categoryID ? data : category)
+          .sort((a, b) => a.name.localeCompare(b.name))
+      );
+      setPosCategory((previous) => previous === oldName ? data.name : previous);
+      setBoardCategory((previous) => previous === oldName ? data.name : previous);
+      setEditingCategory(null);
+      setCategoryEditError('');
+      showBanner('success', 'Category updated successfully.');
+      refreshAllData();
+    } catch {
+      setCategoryEditError('Network error while updating category.');
+    } finally {
+      categoryActionLock.current = false;
+      setSavingCategoryEdit(false);
+    }
+  };
+
+  const handleDeleteCategory = async () => {
+    if (categoryActionLock.current || !pendingCategoryDelete) return;
+    categoryActionLock.current = true;
+    setDeletingCategory(true);
+    setCategoryDeleteError('');
+    try {
+      const res = await fetch(`${API_URL}/categories/${pendingCategoryDelete.categoryID}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setCategoryDeleteError(data.error?.message || 'Unable to delete category.');
+        return;
+      }
+
+      const deletedName = pendingCategoryDelete.name;
+      setCategoryNames((previous) =>
+        previous.filter((category) => category.categoryID !== pendingCategoryDelete.categoryID)
+      );
+      setPosCategory((previous) => previous === deletedName ? '__all__' : previous);
+      setBoardCategory((previous) => previous === deletedName ? '__all__' : previous);
+      setPendingCategoryDelete(null);
+      showBanner('success', 'Category deleted successfully.');
+      refreshAllData();
+    } catch {
+      setCategoryDeleteError('Network error while deleting category.');
+    } finally {
+      categoryActionLock.current = false;
+      setDeletingCategory(false);
+    }
+  };
+
+  const handleDeleteProduct = async () => {
+    if (productDeleteLock.current || !pendingProductDelete) return;
+    productDeleteLock.current = true;
+    setDeletingProduct(true);
+    setProductDeleteError('');
+    try {
+      const res = await fetch(`${API_URL}/products/${pendingProductDelete.productID}`, {
+        method: 'DELETE',
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('json')) {
+        await res.text();
+        setProductDeleteError(
+          res.status === 404
+            ? 'The product deletion endpoint was not found. Restart the backend and try again.'
+            : `The backend returned an unexpected response (HTTP ${res.status} ${res.statusText}).`
+        );
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) {
+        setProductDeleteError(data.error?.message || 'Unable to remove product.');
+        return;
+      }
+
+      setPendingProductDelete(null);
+      showBanner('success', 'Product removed from active catalog.');
+      refreshAllData();
+    } catch {
+      setProductDeleteError('Network error while removing product.');
+    } finally {
+      productDeleteLock.current = false;
+      setDeletingProduct(false);
     }
   };
 
   const handleCreateNewCut = async (e) => {
     e.preventDefault();
+    if (creatingCut) return;
     setCreatingCut(true);
     try {
       const res = await fetch(`${API_URL}/products`, {
@@ -325,7 +700,7 @@ export default function App() {
       setShowNewCutModal(false);
       setNewCutForm({
         cutName: '',
-        category: 'Pork',
+        category: categoryNames[0]?.name || '',
         unitPricePerKg: '',
         initialWeightKg: '',
         expirationDate: getPlusDaysISO(7),
@@ -343,13 +718,29 @@ export default function App() {
   // --- STORE MANAGER: BATCH & SPOILAGE HANDLERS ---
   const handleAddBatch = async (e) => {
     e.preventDefault();
+    if (addingBatch) return;
+    const weight = parseFloat(batchWeight);
+    if (!batchProductId || !batchReceivedDate || !batchExpirationDate) {
+      showBanner('error', 'Select a meat cut and enter both received and expiration dates.');
+      return;
+    }
+    if (Number.isNaN(weight) || weight <= 0) {
+      showBanner('error', 'Delivered weight must be greater than zero.');
+      return;
+    }
+    if (new Date(batchExpirationDate) < new Date(batchReceivedDate)) {
+      showBanner('error', 'Expiration date cannot be earlier than the received date.');
+      return;
+    }
+
+    setAddingBatch(true);
     try {
       const res = await fetch(`${API_URL}/batches`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          productID: Number(batchProductId),
-          availableWeightKg: parseFloat(batchWeight),
+          productId: batchProductId,
+          availableWeightKg: weight,
           receivedDate: batchReceivedDate,
           expirationDate: batchExpirationDate,
         }),
@@ -369,22 +760,44 @@ export default function App() {
       refreshAllData();
     } catch {
       showBanner('error', 'Network error while adding batch.');
+    } finally {
+      setAddingBatch(false);
     }
   };
 
   const handleLogSpoilage = async (e) => {
     e.preventDefault();
-    if (!spoilageBatchId) return;
+    if (spoilageSubmitLock.current) return;
+    const weight = Number(spoilageWeight);
+    const reason = spoilageReason.trim();
+    const selectedBatch = batches.find((batch) => String(batch.batchID) === String(spoilageBatchId));
+    if (!spoilageBatchId) {
+      showBanner('error', 'Select an inventory batch before recording a deduction.');
+      return;
+    }
+    if (!Number.isFinite(weight) || weight <= 0) {
+      showBanner('error', 'Spoiled weight must be a number greater than zero.');
+      return;
+    }
+    if (!selectedBatch || weight > Number(selectedBatch.availableWeightKg)) {
+      showBanner('error', `Spoiled weight cannot exceed the selected batch's ${Number(selectedBatch?.availableWeightKg || 0).toFixed(3)} kg available.`);
+      return;
+    }
+    if (!reason) {
+      showBanner('error', 'Enter a reason for the spoilage deduction.');
+      return;
+    }
 
+    spoilageSubmitLock.current = true;
+    setRecordingSpoilage(true);
     try {
       const res = await fetch(`${API_URL}/spoilage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          batchID: Number(spoilageBatchId),
-          weightKg: parseFloat(spoilageWeight),
-          reason: spoilageReason,
-          loggedBy: 2,
+          batchId: spoilageBatchId,
+          weightKg: weight,
+          reason,
         }),
       });
 
@@ -398,16 +811,20 @@ export default function App() {
         'success',
         `Spoilage #${data.spoilageID} recorded: -${Number(data.weightKg).toFixed(2)} kg from Batch #${data.batchID} (${data.cutName})`
       );
-      setSpoilageWeight('0.50');
+      setSpoilageWeight('');
+      setSpoilageReason('');
       refreshAllData();
     } catch {
       showBanner('error', 'Network error while recording spoilage.');
+    } finally {
+      spoilageSubmitLock.current = false;
+      setRecordingSpoilage(false);
     }
   };
 
   const formatDate = (dateStr) => {
     if (!dateStr) return '';
-    return new Date(dateStr).toLocaleDateString('en-CA');
+    return getExpiryDateISO(dateStr) || '';
   };
 
   const getStockStatusBadge = (stockKg) => {
@@ -434,10 +851,10 @@ export default function App() {
   };
 
   const getExpiryBadge = (expDateStr) => {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const expDate = new Date(expDateStr);
-    const diffDays = Math.ceil((expDate - today) / (1000 * 60 * 60 * 24));
+    const expDate = getExpiryDateISO(expDateStr);
+    const diffDays = expDate
+      ? Math.round((Date.parse(`${expDate}T00:00:00Z`) - Date.parse(`${businessDate}T00:00:00Z`)) / 86400000)
+      : -1;
 
     if (diffDays < 0) {
       return (
@@ -582,18 +999,18 @@ export default function App() {
 
                 {/* Category Filter Pills */}
                 <div className="flex flex-wrap gap-2 mb-4">
-                  {categories.map((cat) => (
+                  {categoryFilters.map(({ value, label }) => (
                     <button
-                      key={cat}
+                      key={value}
                       type="button"
-                      onClick={() => setPosCategory(cat)}
+                      onClick={() => setPosCategory(value)}
                       className={`px-3 py-1 rounded-full text-xs font-semibold border transition-colors ${
-                        posCategory === cat
+                        posCategory === value
                           ? 'bg-slate-900 text-white border-slate-900'
                           : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
                       }`}
                     >
-                      {cat}
+                      {label}
                     </button>
                   ))}
                 </div>
@@ -602,12 +1019,13 @@ export default function App() {
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5 max-h-72 overflow-y-auto pr-1">
                   {filteredPosProducts.map((p) => {
                     const isSelected = String(p.productID) === String(selectedProductId);
-                    const outOfStock = Number(p.totalStockKg) <= 0;
+                    const sellableStock = getSellableStock(p);
+                    const outOfStock = sellableStock <= 0;
+                    const hasExpiredInventory = getExpiredStock(p) > 0;
                     return (
                       <button
                         key={p.productID}
                         type="button"
-                        disabled={outOfStock}
                         onClick={() => setSelectedProductId(String(p.productID))}
                         className={`text-left p-3 rounded-xl border transition-all ${
                           outOfStock
@@ -630,10 +1048,15 @@ export default function App() {
                                 : 'text-slate-500'
                             }`}
                           >
-                            {Number(p.totalStockKg).toFixed(1)} kg
+                            {sellableStock.toFixed(1)} kg
                           </span>
                         </div>
                         <p className="font-bold text-slate-900 text-sm truncate">{p.cutName}</p>
+                        {outOfStock && (
+                          <p className={`text-[10px] font-semibold mt-0.5 ${hasExpiredInventory ? 'text-red-700' : 'text-slate-500'}`}>
+                            {hasExpiredInventory ? 'Expired stock' : 'Out of stock'}
+                          </p>
+                        )}
                         <p className="text-emerald-700 font-extrabold text-sm mt-1">
                           ₱{Number(p.unitPricePerKg).toFixed(2)}
                           <span className="text-xs font-normal text-slate-500">/kg</span>
@@ -792,9 +1215,20 @@ export default function App() {
                       >
                         <div>
                           <p className="font-bold text-slate-900 text-sm">{item.cutName}</p>
-                          <p className="text-xs text-slate-500 mt-0.5">
-                            {item.itemWeight} kg × ₱{item.unitPricePerKg.toFixed(2)}/kg
-                          </p>
+                          <div className="flex items-center gap-1 mt-1">
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0.05"
+                              value={item.itemWeight}
+                              onChange={(e) => updateCartWeight(item.productID, e.target.value)}
+                              aria-label={`Weight for ${item.cutName}`}
+                              className="w-20 bg-white border border-slate-300 rounded-lg px-2 py-1 text-xs font-bold"
+                            />
+                            <span className="text-xs text-slate-500">
+                              kg × ₱{item.unitPricePerKg.toFixed(2)}/kg
+                            </span>
+                          </div>
                         </div>
                         <div className="text-right">
                           <p className="font-bold text-emerald-700 text-sm">
@@ -825,13 +1259,14 @@ export default function App() {
                       <option value="Cash">Cash</option>
                       <option value="GCash">GCash</option>
                       <option value="Maya">Maya</option>
+                      <option value="Card">Card</option>
                     </select>
                   </div>
 
                   {paymentType !== 'Cash' && (
                     <div>
                       <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
-                        {paymentType} Reference No. (Optional)
+                        {paymentType} Reference No. *
                       </label>
                       <input
                         type="text"
@@ -881,12 +1316,37 @@ export default function App() {
                   className="bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2 text-sm text-slate-800 focus:outline-none focus:border-red-600"
                 />
                 <button
+                  type="button"
+                  onClick={() => openCategoryModal()}
+                  className="bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 font-semibold px-4 py-2 rounded-xl text-sm transition-colors"
+                >
+                  Manage Categories
+                </button>
+                <button
+                  type="button"
                   onClick={() => setShowNewCutModal(true)}
                   className="bg-red-700 hover:bg-red-800 text-white font-bold px-4 py-2 rounded-xl text-sm shadow-xs transition-colors"
                 >
-                  + Add New Meat Cut
+                  + Add Product
                 </button>
               </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2 px-6 py-3 border-b border-slate-200">
+              {categoryFilters.map(({ value, label }) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => setBoardCategory(value)}
+                  className={`px-3 py-1 rounded-full text-xs font-semibold border transition-colors ${
+                    boardCategory === value
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
 
             <div className="overflow-x-auto">
@@ -905,9 +1365,32 @@ export default function App() {
                     <tr key={item.productID} className="hover:bg-slate-50/80 transition-colors">
                       <td className="py-3.5 px-6 font-bold text-slate-900">{item.cutName}</td>
                       <td className="py-3.5 px-4">
-                        <span className="bg-slate-100 text-slate-700 border border-slate-200 px-2.5 py-0.5 rounded-md text-xs font-semibold">
-                          {item.category}
-                        </span>
+                        {editingId === item.productID ? (
+                          <select
+                            aria-label={`Category for ${item.cutName}`}
+                            value={editCategory}
+                            onChange={(e) => {
+                              if (e.target.value === '__add_new_category__') {
+                                openCategoryModal('edit-product');
+                              } else {
+                                setEditCategory(e.target.value);
+                              }
+                            }}
+                            className="max-w-40 bg-white border border-slate-300 rounded-lg px-2 py-1.5 text-xs font-semibold text-slate-800"
+                          >
+                            {!categoryNames.some((category) => category.name === item.category) && (
+                              <option value={item.category}>{item.category}</option>
+                            )}
+                            {categoryNames.map((category) => (
+                              <option key={category.categoryID} value={category.name}>{category.name}</option>
+                            ))}
+                            <option value="__add_new_category__">+ Add New Category</option>
+                          </select>
+                        ) : (
+                          <span className="bg-slate-100 text-slate-700 border border-slate-200 px-2.5 py-0.5 rounded-md text-xs font-semibold">
+                            {item.category}
+                          </span>
+                        )}
                       </td>
                       <td className="py-3.5 px-4">{getStockStatusBadge(item.totalStockKg)}</td>
                       <td className="py-3.5 px-4 font-extrabold text-emerald-700">
@@ -932,24 +1415,56 @@ export default function App() {
                           <div className="inline-flex gap-2">
                             <button
                               onClick={() => savePrice(item)}
-                              className="bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-1.5 rounded-lg text-xs font-bold"
+                              disabled={savingProduct}
+                              className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white px-3.5 py-1.5 rounded-lg text-xs font-bold"
                             >
-                              Save Price
+                              {savingProduct ? 'Saving...' : 'Save Changes'}
                             </button>
                             <button
-                              onClick={() => setEditingId(null)}
+                              onClick={() => {
+                                setEditingId(null);
+                                setEditCategory('');
+                              }}
                               className="bg-slate-200 hover:bg-slate-300 text-slate-700 px-3 py-1.5 rounded-lg text-xs font-semibold"
                             >
                               Cancel
                             </button>
                           </div>
                         ) : (
-                          <button
-                            onClick={() => startEditing(item)}
-                            className="bg-white hover:bg-red-50 text-slate-700 hover:text-red-700 border border-slate-300 hover:border-red-300 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors"
-                          >
-                            Edit Price
-                          </button>
+                          <div className="flex flex-col items-end gap-2">
+                            <div className="inline-flex gap-2">
+                              <button
+                                type="button"
+                                onClick={() => startEditing(item)}
+                                className="bg-white hover:bg-red-50 text-slate-700 hover:text-red-700 border border-slate-300 hover:border-red-300 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors"
+                              >
+                                Edit Product
+                              </button>
+                              <button
+                                type="button"
+                                disabled={hasProductInventory(item) || deletingProduct}
+                                onClick={() => {
+                                  setPendingProductDelete(item);
+                                  setProductDeleteError('');
+                                }}
+                                title={
+                                  hasProductInventory(item)
+                                    ? 'Products can only be removed when every inventory batch has zero remaining weight.'
+                                    : 'Remove this product from the active catalog.'
+                                }
+                                className="rounded-lg border border-red-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-red-700 transition-colors hover:bg-red-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-100 disabled:text-slate-400"
+                              >
+                                Delete Product
+                              </button>
+                            </div>
+                            {hasProductInventory(item) && (
+                              <p className="max-w-64 text-right text-[11px] leading-4 text-slate-500">
+                                {Number(item.expiredStockKg) > 0
+                                  ? 'Please record remaining expired stock as spoilage before removing this product.'
+                                  : 'This product cannot be deleted because it still has remaining inventory.'}
+                              </p>
+                            )}
+                          </div>
                         )}
                       </td>
                     </tr>
@@ -1036,9 +1551,10 @@ export default function App() {
 
                 <button
                   type="submit"
-                  className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2.5 rounded-xl text-sm transition-colors"
+                  disabled={addingBatch}
+                  className="w-full bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white font-bold py-2.5 rounded-xl text-sm transition-colors"
                 >
-                  + Add Stock Batch
+                  {addingBatch ? 'Adding Batch...' : '+ Add Stock Batch'}
                 </button>
               </form>
 
@@ -1078,8 +1594,9 @@ export default function App() {
                     </label>
                     <input
                       type="number"
-                      step="0.01"
-                      min="0.05"
+                      step="0.001"
+                      min="0.001"
+                      max={batches.find((batch) => String(batch.batchID) === String(spoilageBatchId))?.availableWeightKg}
                       value={spoilageWeight}
                       onChange={(e) => setSpoilageWeight(e.target.value)}
                       className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-sm font-bold text-slate-900"
@@ -1104,10 +1621,10 @@ export default function App() {
 
                 <button
                   type="submit"
-                  disabled={batches.length === 0}
+                  disabled={batches.length === 0 || recordingSpoilage}
                   className="w-full bg-red-700 hover:bg-red-800 disabled:bg-slate-200 text-white font-bold py-2.5 rounded-xl text-sm transition-colors"
                 >
-                  Log Spoilage Deduction
+                  {recordingSpoilage ? 'Processing...' : 'Log Deduction'}
                 </button>
               </form>
             </div>
@@ -1196,12 +1713,45 @@ export default function App() {
         )}
       </main>
 
+      {stockWarning && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4"
+          role="presentation"
+          onClick={() => setStockWarning(null)}
+        >
+          <section
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="stock-warning-title"
+            aria-describedby="stock-warning-message"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border border-amber-200 bg-white p-6 shadow-2xl"
+          >
+            <div className="flex items-start gap-3">
+              <span aria-hidden="true" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-amber-100 text-xl text-amber-800">!</span>
+              <div>
+                <h2 id="stock-warning-title" className="text-lg font-bold text-slate-900">{stockWarning.title}</h2>
+                <p id="stock-warning-message" className="mt-2 text-sm leading-6 text-slate-600">{stockWarning.message}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              autoFocus
+              onClick={() => setStockWarning(null)}
+              className="mt-5 w-full rounded-xl bg-red-700 px-4 py-2.5 text-sm font-bold text-white hover:bg-red-800"
+            >
+              Dismiss
+            </button>
+          </section>
+        </div>
+      )}
+
       {/* ================= MODAL 1: ADD NEW MEAT CUT ================= */}
       {showNewCutModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-6 shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-200 pb-3 mb-4">
-              <h3 className="text-lg font-bold text-slate-900">Add New Meat Cut</h3>
+              <h3 className="text-lg font-bold text-slate-900">Add Product</h3>
               <button
                 onClick={() => setShowNewCutModal(false)}
                 className="text-slate-400 hover:text-slate-700 text-sm font-bold"
@@ -1213,7 +1763,7 @@ export default function App() {
             <form onSubmit={handleCreateNewCut} className="space-y-4">
               <div>
                 <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1">
-                  Meat Cut Name *
+                  Product Name *
                 </label>
                 <input
                   type="text"
@@ -1231,15 +1781,22 @@ export default function App() {
                     Category *
                   </label>
                   <select
+                    required
                     value={newCutForm.category}
-                    onChange={(e) => setNewCutForm({ ...newCutForm, category: e.target.value })}
+                    onChange={(e) => {
+                      if (e.target.value === '__add_new_category__') {
+                        openCategoryModal('new-product');
+                      } else {
+                        setNewCutForm({ ...newCutForm, category: e.target.value });
+                      }
+                    }}
                     className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-900"
                   >
-                    <option value="Pork">Pork</option>
-                    <option value="Offal">Offal</option>
-                    <option value="Beef">Beef</option>
-                    <option value="Chicken">Chicken</option>
-                    <option value="Processed">Processed</option>
+                    <option value="">Select a category</option>
+                    {categoryNames.map((category) => (
+                      <option key={category.categoryID} value={category.name}>{category.name}</option>
+                    ))}
+                    <option value="__add_new_category__">+ Add New Category</option>
                   </select>
                 </div>
 
@@ -1304,11 +1861,255 @@ export default function App() {
                   disabled={creatingCut}
                   className="bg-red-700 hover:bg-red-800 text-white font-bold px-5 py-2.5 rounded-xl text-sm shadow-xs"
                 >
-                  {creatingCut ? 'Saving...' : 'Create Meat Cut'}
+                  {creatingCut ? 'Saving...' : 'Create Product'}
                 </button>
               </div>
             </form>
           </div>
+        </div>
+      )}
+
+      {showCategoryModal && (
+        <div className="fixed inset-0 z-[60] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="category-modal-title"
+            className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-6 shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3 mb-4">
+              <div>
+                <h3 id="category-modal-title" className="text-lg font-bold text-slate-900">
+                  {categoryModalSource === 'manage' ? 'Manage Categories' : 'Add New Category'}
+                </h3>
+                <p className="mt-1 text-xs text-slate-500">Categories are shared by the catalog and POS.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCategoryModal(false)}
+                disabled={savingCategory}
+                aria-label="Close category dialog"
+                className="text-slate-400 hover:text-slate-700 text-sm font-bold disabled:opacity-50"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateCategory} className="space-y-4">
+              <div>
+                <label htmlFor="new-category-name" className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Category Name
+                </label>
+                <input
+                  id="new-category-name"
+                  type="text"
+                  required
+                  maxLength={50}
+                  autoFocus
+                  value={newCategoryName}
+                  onChange={(e) => {
+                    setNewCategoryName(e.target.value);
+                    setCategoryError('');
+                  }}
+                  placeholder="e.g., Beef, Chicken, Seafood"
+                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:border-red-600"
+                />
+                <p className="mt-1 text-right text-[11px] text-slate-400">{newCategoryName.length}/50</p>
+              </div>
+
+              {categoryError && (
+                <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
+                  {categoryError}
+                </p>
+              )}
+
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">Existing Categories</h4>
+                {categoryNames.length === 0 ? (
+                  <p className="text-sm text-slate-500">No categories have been created yet.</p>
+                ) : (
+                  <div className="max-h-44 space-y-2 overflow-y-auto">
+                    {categoryNames.map((category) => (
+                      <div
+                        key={category.categoryID}
+                        className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2"
+                      >
+                        <span className="truncate text-sm font-semibold text-slate-700">{category.name}</span>
+                        <div className="flex shrink-0 gap-2">
+                          <button
+                            type="button"
+                            disabled={!category.categoryID}
+                            title={!category.categoryID ? 'Restart the backend to enable category editing.' : 'Edit category'}
+                            onClick={() => openEditCategory(category)}
+                            className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!category.categoryID}
+                            title={!category.categoryID ? 'Restart the backend to enable category deletion.' : 'Delete category'}
+                            onClick={() => {
+                              setPendingCategoryDelete(category);
+                              setCategoryDeleteError('');
+                            }}
+                            className="rounded-md border border-red-200 bg-white px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowCategoryModal(false)}
+                  disabled={savingCategory}
+                  className="px-4 py-2.5 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingCategory}
+                  className="bg-red-700 hover:bg-red-800 disabled:bg-slate-300 text-white font-bold px-5 py-2.5 rounded-xl text-sm shadow-xs"
+                >
+                  {savingCategory ? 'Saving...' : 'Save Category'}
+                </button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
+
+      {editingCategory && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 p-4">
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="edit-category-title"
+            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl"
+          >
+            <h3 id="edit-category-title" className="text-lg font-bold text-slate-900">Edit Category</h3>
+            <form onSubmit={handleSaveCategoryEdit} className="mt-4 space-y-4">
+              <div>
+                <label htmlFor="edit-category-name" className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Category Name
+                </label>
+                <input
+                  id="edit-category-name"
+                  type="text"
+                  required
+                  maxLength={50}
+                  autoFocus
+                  value={categoryEditName}
+                  onChange={(e) => {
+                    setCategoryEditName(e.target.value);
+                    setCategoryEditError('');
+                  }}
+                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 focus:border-red-600 focus:outline-none"
+                />
+              </div>
+              {categoryEditError && (
+                <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{categoryEditError}</p>
+              )}
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={savingCategoryEdit}
+                  onClick={() => setEditingCategory(null)}
+                  className="rounded-xl px-4 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingCategoryEdit}
+                  className="rounded-xl bg-red-700 px-5 py-2.5 text-sm font-bold text-white hover:bg-red-800 disabled:bg-slate-300"
+                >
+                  {savingCategoryEdit ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
+
+      {pendingCategoryDelete && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 p-4">
+          <section
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="delete-category-title"
+            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl"
+          >
+            <h3 id="delete-category-title" className="text-lg font-bold text-slate-900">Delete Category?</h3>
+            <p className="mt-2 text-sm leading-6 text-slate-600">
+              Are you sure you want to delete “{pendingCategoryDelete.name}”?
+            </p>
+            {categoryDeleteError && (
+              <p role="alert" className="mt-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{categoryDeleteError}</p>
+            )}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingCategory}
+                onClick={() => setPendingCategoryDelete(null)}
+                className="rounded-xl px-4 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingCategory}
+                onClick={handleDeleteCategory}
+                className="rounded-xl bg-red-700 px-5 py-2.5 text-sm font-bold text-white hover:bg-red-800 disabled:bg-slate-300"
+              >
+                {deletingCategory ? 'Deleting...' : 'Delete Category'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {pendingProductDelete && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 p-4">
+          <section
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="delete-product-title"
+            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl"
+          >
+            <h3 id="delete-product-title" className="text-lg font-bold text-slate-900">Delete Product?</h3>
+            <p className="mt-2 text-sm leading-6 text-slate-600">
+              Are you sure you want to remove “{pendingProductDelete.cutName}” from the catalog? This product has no remaining inventory.
+            </p>
+            {productDeleteError && (
+              <p role="alert" className="mt-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{productDeleteError}</p>
+            )}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingProduct}
+                onClick={() => setPendingProductDelete(null)}
+                className="rounded-xl px-4 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingProduct}
+                onClick={handleDeleteProduct}
+                className="rounded-xl bg-red-700 px-5 py-2.5 text-sm font-bold text-white hover:bg-red-800 disabled:bg-slate-300"
+              >
+                {deletingProduct ? 'Removing...' : 'Confirm Delete'}
+              </button>
+            </div>
+          </section>
         </div>
       )}
 

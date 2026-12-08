@@ -1,13 +1,40 @@
-const mysql = require('mysql2/promise');
+const { MongoClient } = require('mongodb');
 require('dotenv').config();
 
-const pool = mysql.createPool({
-  host: process.env.DB_HOST,
-  user: process.env.DB_USER,
-  password: process.env.DB_PASSWORD,
-  database: process.env.DB_NAME,
-  waitForConnections: true,
-  connectionLimit: 10,
-});
+const uri = process.env.MONGODB_URI;
+const databaseName = process.env.MONGODB_DATABASE || 'jds_meatshop';
 
-module.exports = pool;
+let client;
+let database;
+
+async function connectDatabase() {
+  if (database) return database;
+  if (!uri) throw new Error('MONGODB_URI is not configured.');
+
+  client = new MongoClient(uri, {
+    maxPoolSize: 10,
+    serverSelectionTimeoutMS: 10000,
+  });
+  await client.connect();
+  await client.db(databaseName).command({ ping: 1 });
+  database = client.db(databaseName);
+  return database;
+}
+
+function getDatabase() {
+  if (!database) throw new Error('Database connection is not initialized.');
+  return database;
+}
+
+function getClient() {
+  if (!client) throw new Error('MongoDB client is not initialized.');
+  return client;
+}
+
+async function closeDatabase() {
+  if (client) await client.close();
+  client = undefined;
+  database = undefined;
+}
+
+module.exports = { connectDatabase, getDatabase, getClient, closeDatabase };

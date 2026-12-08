@@ -1,333 +1,837 @@
 const express = require('express');
 const cors = require('cors');
+const bcrypt = require('bcryptjs');
+const { ObjectId } = require('mongodb');
 require('dotenv').config();
-const pool = require('./db');
+const { connectDatabase, getDatabase, getClient, closeDatabase } = require('./db');
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
+const resolveTerminalOperator = async (allowedRoles) => {
+  const db = getDatabase();
+  const configuredUsername = process.env.TERMINAL_OPERATOR_USERNAME;
+  if (configuredUsername) {
+    const user = await db.collection('users').findOne({ username: configuredUsername });
+    if (user && (!allowedRoles || allowedRoles.includes(user.role))) {
+      return { userId: user._id, username: user.username, role: user.role };
+    }
+  }
+
+  for (const role of allowedRoles || []) {
+    const user = await db.collection('users').findOne({ role });
+    if (user) return { userId: user._id, username: user.username, role: user.role };
+  }
+  return null;
+};
+
+const terminalOperator = (allowedRoles) => async (req, res, next) => {
+  try {
+    const operator = await resolveTerminalOperator(allowedRoles);
+    if (!operator) {
+      return res.status(409).json({
+        error: {
+          code: 'OPERATOR_NOT_CONFIGURED',
+          message: 'No valid staff identity is available for this operation. Set TERMINAL_OPERATOR_USERNAME to an existing MongoDB user.',
+        },
+      });
+    }
+    req.auth = operator;
+    next();
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Could not resolve the terminal operator.' } });
+  }
+};
+
+const asObjectId = (value) => {
+  if (value instanceof ObjectId) return value;
+  return ObjectId.isValid(String(value)) ? new ObjectId(String(value)) : null;
+};
+
+const dateValue = (value) => {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+};
+
+const storedWeight = (value) => {
+  if (value === null || value === undefined || (typeof value === 'string' && !value.trim())) {
+    return Number.NaN;
+  }
+  const weight = Number(value);
+  return Number.isFinite(weight) ? weight : Number.NaN;
+};
+
+const manilaDate = (value = new Date()) => {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Manila',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(value);
+  const fields = Object.fromEntries(parts.map(({ type, value: part }) => [type, part]));
+  return `${fields.year}-${fields.month}-${fields.day}`;
+};
+
+const expiryCalendarDate = (value) => {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  if (
+    date.getUTCHours() === 0 &&
+    date.getUTCMinutes() === 0 &&
+    date.getUTCSeconds() === 0 &&
+    date.getUTCMilliseconds() === 0
+  ) {
+    return date.toISOString().slice(0, 10);
+  }
+  return manilaDate(date);
+};
+
+const isExpiredBatch = (batch, businessDate = manilaDate()) => {
+  const expirationDate = expiryCalendarDate(batch.expirationDate);
+  return !expirationDate || expirationDate < businessDate;
+};
+
+const formatDate = (value) => {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+};
+
+const legacyProduct = (product, stock = 0, expiredStock = 0) => ({
+  productID: product._id.toHexString(),
+  cutName: product.cutName,
+  category: product.category,
+  unitPricePerKg: Number(product.unitPricePerKg),
+  totalStockKg: Number(stock),
+  expiredStockKg: Number(expiredStock),
+  inventoryWeightKg: Number(product.inventoryWeightKg ?? stock + expiredStock),
+  hasOutstandingInventory: Boolean(product.hasOutstandingInventory ?? stock + expiredStock > 0),
+});
+
+const normalizeCategoryName = (name) => String(name).trim().toLocaleLowerCase('en-US');
+
+const syncProductCategories = async (db) => {
+  const productCategories = (await db.collection('meat_cuts').distinct('category'))
+    .filter((name) => typeof name === 'string' && name.trim())
+    .map((name) => name.trim())
+    .sort((a, b) => normalizeCategoryName(a).localeCompare(normalizeCategoryName(b)) || a.localeCompare(b));
+
+  for (const name of productCategories) {
+    const normalizedName = normalizeCategoryName(name);
+    await db.collection('product_categories').updateOne(
+      { normalizedName },
+      { $setOnInsert: { name, normalizedName, createdAt: new Date() } },
+      { upsert: true }
+    );
+  }
+};
+
+const getCategories = async (db) => {
+  await syncProductCategories(db);
+  return db.collection('product_categories')
+    .find({}, { projection: { name: 1, normalizedName: 1 } })
+    .sort({ name: 1, _id: 1 })
+    .toArray();
+};
+
+const registerCategory = async (db, name, createdBy) => {
+  const normalizedName = normalizeCategoryName(name);
+  await syncProductCategories(db);
+  const categories = db.collection('product_categories');
+  let existing = await categories.findOne({ normalizedName });
+  if (existing) return existing.name;
+
+  try {
+    const result = await categories.insertOne({
+      name: name.trim(),
+      normalizedName,
+      createdAt: new Date(),
+      createdBy,
+    });
+    existing = await categories.findOne({ _id: result.insertedId });
+  } catch (err) {
+    if (err.code !== 11000) throw err;
+    existing = await categories.findOne({ normalizedName });
+  }
+  if (!existing) throw new Error('Category registration failed.');
+  return existing.name;
+};
+
+const matchingCategoryValues = async (db, normalizedName, session) => {
+  const values = await db.collection('meat_cuts').distinct('category', {}, session ? { session } : {});
+  return values.filter((value) =>
+    typeof value === 'string' && normalizeCategoryName(value) === normalizedName
+  );
+};
+
+const legacyBatch = (batch, cutName) => ({
+  batchID: batch._id.toHexString(),
+  productID: batch.productId?.toHexString?.() || batch.productId,
+  cutName,
+  category: batch.category,
+  availableWeightKg: Number(batch.availableWeightKg),
+  receivedDate: formatDate(batch.receivedDate),
+  expirationDate: formatDate(batch.expirationDate),
+});
+
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', database: 'jds_meatshop' });
+});
+
+app.post('/login', async (req, res) => {
+  try {
+    const { username, password } = req.body;
+    if (!username || !password) {
+      return res.status(422).json({ error: { code: 'VALIDATION_ERROR', message: 'Username and password are required.' } });
+    }
+
+    const db = getDatabase();
+    const user = await db.collection('users').findOne({ username: String(username).trim() });
+    if (!user) {
+      return res.status(401).json({ error: { code: 'INVALID_CREDENTIALS', message: 'Invalid username or password.' } });
+    }
+
+    let valid = false;
+    if (typeof user.passwordHash === 'string' && /^\$2[aby]\$/.test(user.passwordHash)) {
+      valid = await bcrypt.compare(String(password), user.passwordHash);
+    } else if (typeof user.passwordHash === 'string') {
+      valid = String(password) === user.passwordHash;
+    }
+
+    if (!valid) {
+      return res.status(401).json({ error: { code: 'INVALID_CREDENTIALS', message: 'Invalid username or password.' } });
+    }
+
+    res.json({
+      user: {
+        _id: user._id,
+        username: user.username,
+        role: user.role,
+        createdAt: user.createdAt,
+      },
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Authentication failed.' } });
+  }
+});
+
+app.post('/logout', (req, res) => {
+  res.json({ status: 'logged_out' });
+});
+
 app.get('/products', async (req, res) => {
   try {
-    const [rows] = await pool.query(`
-      SELECT 
-        m.productID,
-        m.cutName,
-        m.category,
-        m.unitPricePerKg,
-        COALESCE(SUM(b.availableWeightKg), 0) AS totalStockKg
-      FROM meat_cuts m
-      LEFT JOIN inventory_batches b ON m.productID = b.productID
-      GROUP BY m.productID, m.cutName, m.category, m.unitPricePerKg
-      ORDER BY m.productID ASC
-    `);
-    res.status(200).json(rows);
+    const db = getDatabase();
+    const products = await db.collection('meat_cuts').find({ isActive: { $ne: false } }).sort({ _id: 1 }).toArray();
+    const businessDate = manilaDate();
+    const inventoryBatches = await db.collection('inventory_batches').find({}).toArray();
+    const sellableTotals = new Map();
+    const expiredTotals = new Map();
+    const inventoryTotals = new Map();
+    const outstandingInventory = new Set();
+    for (const batch of inventoryBatches) {
+      const productId = batch.productId?.toHexString?.() || String(batch.productId);
+      const weight = storedWeight(batch.availableWeightKg);
+      if (!Number.isFinite(weight) || weight !== 0) outstandingInventory.add(productId);
+      if (!Number.isFinite(weight) || weight <= 0) continue;
+      inventoryTotals.set(productId, (inventoryTotals.get(productId) || 0) + weight);
+      const target = isExpiredBatch(batch, businessDate) ? expiredTotals : sellableTotals;
+      target.set(productId, (target.get(productId) || 0) + weight);
+    }
+
+    res.json(products.map((product) =>
+      legacyProduct(
+        {
+          ...product,
+          inventoryWeightKg: inventoryTotals.get(product._id.toHexString()) || 0,
+          hasOutstandingInventory: outstandingInventory.has(product._id.toHexString()),
+        },
+        sellableTotals.get(product._id.toHexString()) || 0,
+        expiredTotals.get(product._id.toHexString()) || 0
+      )
+    ));
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to fetch products.' } });
   }
 });
 
-app.put('/products/:id', async (req, res) => {
-  const { id } = req.params;
-  const { cutName, category, unitPricePerKg } = req.body;
-
-  const parsedPrice = parseFloat(unitPricePerKg);
-  if (isNaN(parsedPrice) || parsedPrice <= 0) {
-    return res.status(422).json({
-      error: { code: 'INVALID_PRICE', message: 'unitPricePerKg must be a positive number.' }
-    });
-  }
-
+app.get('/categories', async (req, res) => {
   try {
-    const [existing] = await pool.query('SELECT * FROM meat_cuts WHERE productID = ?', [id]);
-    if (existing.length === 0) {
-      return res.status(404).json({
-        error: { code: 'PRODUCT_NOT_FOUND', message: `No meat cut exists with ID ${id}.` }
-      });
-    }
-
-    const updatedName = cutName ? cutName.trim() : existing[0].cutName;
-    const updatedCategory = category ? category.trim() : existing[0].category;
-
-    await pool.query(
-      'UPDATE meat_cuts SET cutName = ?, category = ?, unitPricePerKg = ? WHERE productID = ?',
-      [updatedName, updatedCategory, parsedPrice.toFixed(2), id]
-    );
-
-    res.status(200).json({
-      productID: Number(id),
-      cutName: updatedName,
-      category: updatedCategory,
-      unitPricePerKg: Number(parsedPrice.toFixed(2))
-    });
+    const categories = await getCategories(getDatabase());
+    res.json(categories.map((category) => ({
+      categoryID: category._id.toHexString(),
+      name: category.name,
+    })));
   } catch (err) {
     console.error(err);
-    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to update product price.' } });
+    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to fetch product categories.' } });
   }
 });
 
-app.post('/products', async (req, res) => {
-  const { cutName, category, unitPricePerKg, initialWeightKg, expirationDate } = req.body;
-  const parsedPrice = parseFloat(unitPricePerKg);
-  const parsedInitialWeight = initialWeightKg ? parseFloat(initialWeightKg) : 0;
-
-  if (!cutName || !cutName.trim() || !category || !category.trim() || isNaN(parsedPrice) || parsedPrice <= 0) {
-    return res.status(422).json({
-      error: { code: 'VALIDATION_ERROR', message: 'Cut name, category, and a positive price per kg are required.' }
-    });
+app.post('/categories', terminalOperator(['StoreManager', 'StoreOwner']), async (req, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  if (!name) {
+    return res.status(400).json({ error: { code: 'INVALID_CATEGORY', message: 'Please enter a category name.' } });
+  }
+  if (name.length > 50) {
+    return res.status(400).json({ error: { code: 'INVALID_CATEGORY', message: 'Category names must be 50 characters or fewer.' } });
   }
 
-  if (parsedInitialWeight < 0 || isNaN(parsedInitialWeight)) {
-    return res.status(422).json({
-      error: { code: 'INVALID_WEIGHT', message: 'Initial stock weight cannot be negative.' }
-    });
-  }
-
-  const conn = await pool.getConnection();
+  const normalizedName = normalizeCategoryName(name);
   try {
-    await conn.beginTransaction();
-
-    const [duplicate] = await conn.query(
-      'SELECT productID FROM meat_cuts WHERE LOWER(cutName) = LOWER(?)',
-      [cutName.trim()]
-    );
-    if (duplicate.length > 0) {
-      await conn.rollback();
-      return res.status(409).json({
-        error: { code: 'DUPLICATE_CUT', message: `"${cutName.trim()}" already exists in the catalog.` }
-      });
+    const db = getDatabase();
+    await syncProductCategories(db);
+    if (await db.collection('product_categories').findOne({ normalizedName })) {
+      return res.status(409).json({ error: { code: 'DUPLICATE_CATEGORY', message: 'This category already exists.' } });
     }
 
-    const [result] = await conn.query(
-      'INSERT INTO meat_cuts (cutName, category, unitPricePerKg) VALUES (?, ?, ?)',
-      [cutName.trim(), category.trim(), parsedPrice.toFixed(2)]
-    );
-    const productID = result.insertId;
+    try {
+      const result = await db.collection('product_categories').insertOne({
+        name,
+        normalizedName,
+        createdAt: new Date(),
+        createdBy: req.auth.userId,
+      });
+      return res.status(201).json({ categoryID: result.insertedId.toHexString(), name });
+    } catch (err) {
+      if (err.code === 11000) {
+        return res.status(409).json({ error: { code: 'DUPLICATE_CATEGORY', message: 'This category already exists.' } });
+      }
+      throw err;
+    }
 
-    if (parsedInitialWeight > 0) {
-      const today = new Date();
-      const receivedStr = today.toISOString().slice(0, 10);
-      const defaultExp = new Date(today);
-      defaultExp.setDate(defaultExp.getDate() + 7);
-      const expStr = expirationDate || defaultExp.toISOString().slice(0, 10);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Unable to save category. Please try again.' } });
+  }
+});
 
-      await conn.query(
-        'INSERT INTO inventory_batches (productID, availableWeightKg, receivedDate, expirationDate) VALUES (?, ?, ?, ?)',
-        [productID, Number(parsedInitialWeight.toFixed(3)), receivedStr, expStr]
+app.put('/categories/:id', terminalOperator(['StoreManager', 'StoreOwner']), async (req, res) => {
+  const id = asObjectId(req.params.id);
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  if (!id) return res.status(404).json({ error: { code: 'CATEGORY_NOT_FOUND', message: 'Category was not found.' } });
+  if (!name || name.length > 50) {
+    return res.status(400).json({ error: { code: 'INVALID_CATEGORY', message: 'A category name of 1 to 50 characters is required.' } });
+  }
+
+  let session;
+  try {
+    const db = getDatabase();
+    const client = getClient();
+    session = client.startSession();
+    let updatedCategory;
+    await session.withTransaction(async () => {
+      const categories = db.collection('product_categories');
+      const existing = await categories.findOne({ _id: id }, { session });
+      if (!existing) {
+        throw Object.assign(new Error('Category was not found.'), { status: 404, code: 'CATEGORY_NOT_FOUND' });
+      }
+
+      const normalizedName = normalizeCategoryName(name);
+      const duplicate = await categories.findOne({ normalizedName }, { session });
+      if (duplicate && !duplicate._id.equals(id)) {
+        throw Object.assign(new Error('This category already exists.'), { status: 409, code: 'DUPLICATE_CATEGORY' });
+      }
+
+      const oldNormalizedName = existing.normalizedName || normalizeCategoryName(existing.name);
+      const productCategoryValues = await matchingCategoryValues(db, oldNormalizedName, session);
+      for (const categoryValue of productCategoryValues) {
+        await db.collection('meat_cuts').updateMany(
+          { category: categoryValue },
+          { $set: { category: name } },
+          { session }
+        );
+      }
+      await categories.updateOne(
+        { _id: id },
+        { $set: { name, normalizedName } },
+        { session }
       );
-    }
-
-    await conn.commit();
-
-    res.status(201).json({
-      productID,
-      cutName: cutName.trim(),
-      category: category.trim(),
-      unitPricePerKg: Number(parsedPrice.toFixed(2)),
-      totalStockKg: Number(parsedInitialWeight.toFixed(3))
+      updatedCategory = { categoryID: id.toHexString(), name };
     });
+    res.json(updatedCategory);
   } catch (err) {
-    await conn.rollback();
+    const status = err.status || 500;
     console.error(err);
-    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to create new meat cut.' } });
+    res.status(status).json({
+      error: {
+        code: err.code || 'SERVER_ERROR',
+        message: status === 500 ? 'Failed to update category.' : err.message,
+      },
+    });
   } finally {
-    conn.release();
+    if (session) await session.endSession();
   }
 });
+
+app.delete('/categories/:id', terminalOperator(['StoreManager', 'StoreOwner']), async (req, res) => {
+  const id = asObjectId(req.params.id);
+  if (!id) return res.status(404).json({ error: { code: 'CATEGORY_NOT_FOUND', message: 'Category was not found.' } });
+
+  let session;
+  try {
+    const db = getDatabase();
+    const client = getClient();
+    session = client.startSession();
+    await session.withTransaction(async () => {
+      const categories = db.collection('product_categories');
+      const category = await categories.findOne({ _id: id }, { session });
+      if (!category) {
+        throw Object.assign(new Error('Category was not found.'), { status: 404, code: 'CATEGORY_NOT_FOUND' });
+      }
+      const assignedValues = await matchingCategoryValues(
+        db,
+        category.normalizedName || normalizeCategoryName(category.name),
+        session
+      );
+      const activeProduct = assignedValues.length
+        ? await db.collection('meat_cuts').findOne(
+          { category: { $in: assignedValues }, isActive: { $ne: false } },
+          { session, projection: { _id: 1 } }
+        )
+        : null;
+      if (activeProduct) {
+        throw Object.assign(
+          new Error('Cannot delete category because active products are still assigned. Reassign them first.'),
+          { status: 409, code: 'CATEGORY_IN_USE' }
+        );
+      }
+      if (assignedValues.length) {
+        await db.collection('meat_cuts').updateMany(
+          { category: { $in: assignedValues }, isActive: false },
+          { $set: { category: '' } },
+          { session }
+        );
+      }
+      await categories.deleteOne({ _id: id }, { session });
+    });
+    res.json({ categoryID: id.toHexString(), message: 'Category deleted successfully.' });
+  } catch (err) {
+    const status = err.status || 500;
+    console.error(err);
+    res.status(status).json({
+      error: {
+        code: err.code || 'SERVER_ERROR',
+        message: status === 500 ? 'Failed to delete category.' : err.message,
+      },
+    });
+  } finally {
+    if (session) await session.endSession();
+  }
+});
+
+app.put('/products/:id', terminalOperator(['StoreManager', 'StoreOwner']), async (req, res) => {
+  try {
+    const id = asObjectId(req.params.id);
+    if (!id) return res.status(404).json({ error: { code: 'PRODUCT_NOT_FOUND', message: 'No meat cut exists with that ID.' } });
+
+    const db = getDatabase();
+    const existing = await db.collection('meat_cuts').findOne({ _id: id, isActive: { $ne: false } });
+    if (!existing) return res.status(404).json({ error: { code: 'PRODUCT_NOT_FOUND', message: `No meat cut exists with ID ${req.params.id}.` } });
+
+    const update = {};
+    if (req.body.unitPricePerKg !== undefined) {
+      const parsedPrice = Number(req.body.unitPricePerKg);
+      if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
+        return res.status(422).json({ error: { code: 'INVALID_PRICE', message: 'unitPricePerKg must be a positive number.' } });
+      }
+      update.unitPricePerKg = Number(parsedPrice.toFixed(2));
+    }
+    if (req.body.category !== undefined) {
+      const category = typeof req.body.category === 'string' ? req.body.category.trim() : '';
+      if (!category || category.length > 50) {
+        return res.status(400).json({ error: { code: 'INVALID_CATEGORY', message: 'A category name of 1 to 50 characters is required.' } });
+      }
+      update.category = await registerCategory(db, category, req.auth.userId);
+    }
+    if (req.body.cutName !== undefined) {
+      const cutName = typeof req.body.cutName === 'string' ? req.body.cutName.trim() : '';
+      if (!cutName) {
+        return res.status(400).json({ error: { code: 'INVALID_PRODUCT', message: 'Cut name cannot be empty.' } });
+      }
+      update.cutName = cutName;
+    }
+    if (!Object.keys(update).length) {
+      return res.status(400).json({ error: { code: 'EMPTY_UPDATE', message: 'Provide at least one product field to update.' } });
+    }
+
+    await db.collection('meat_cuts').updateOne({ _id: id }, { $set: update });
+    res.json({ productID: id.toHexString(), ...existing, ...update });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to update product.' } });
+  }
+});
+
+app.delete('/products/:id', terminalOperator(['StoreManager', 'StoreOwner']), async (req, res) => {
+  const id = asObjectId(req.params.id);
+  if (!id) {
+    return res.status(400).json({ error: { code: 'INVALID_PRODUCT_ID', message: 'A valid MongoDB product ID is required.' } });
+  }
+
+  let session;
+  try {
+    const db = getDatabase();
+    const client = getClient();
+    session = client.startSession();
+    await session.withTransaction(async () => {
+      const product = await db.collection('meat_cuts').findOne(
+        { _id: id, isActive: { $ne: false } },
+        { session }
+      );
+      if (!product) {
+        throw Object.assign(new Error('Product was not found in the active catalog.'), { status: 404, code: 'PRODUCT_NOT_FOUND' });
+      }
+
+      const batches = await db.collection('inventory_batches')
+        .find({ productId: id }, { session, projection: { availableWeightKg: 1, expirationDate: 1 } })
+        .toArray();
+      const weights = batches.map((batch) => storedWeight(batch.availableWeightKg));
+      const hasInvalidOrNegativeWeight = weights.some((weight) => !Number.isFinite(weight) || weight < 0);
+      const positiveBatches = batches.filter((batch) => storedWeight(batch.availableWeightKg) > 0);
+      if (positiveBatches.some((batch) => isExpiredBatch(batch))) {
+        throw Object.assign(
+          new Error('Please record remaining expired stock as spoilage before removing this product.'),
+          { status: 409, code: 'EXPIRED_STOCK_REMAINS' }
+        );
+      }
+      if (hasInvalidOrNegativeWeight || weights.some((weight) => weight !== 0)) {
+        throw Object.assign(
+          new Error('This product cannot be deleted because it still has remaining inventory.'),
+          { status: 409, code: 'INVENTORY_STILL_AVAILABLE' }
+        );
+      }
+
+      const update = await db.collection('meat_cuts').updateOne(
+        { _id: id, isActive: { $ne: false } },
+        {
+          $set: {
+            isActive: false,
+            deactivatedAt: new Date(),
+            deactivatedBy: req.auth.userId,
+          },
+        },
+        { session }
+      );
+      if (update.matchedCount !== 1) {
+        throw Object.assign(new Error('Product is no longer active.'), { status: 404, code: 'PRODUCT_NOT_FOUND' });
+      }
+    });
+    res.json({ productID: id.toHexString(), message: 'Product removed from active catalog.' });
+  } catch (err) {
+    const status = err.status || 500;
+    console.error(err);
+    res.status(status).json({
+      error: {
+        code: err.code || 'SERVER_ERROR',
+        message: status === 500 ? 'Failed to remove product from the catalog.' : err.message,
+      },
+    });
+  } finally {
+    if (session) await session.endSession();
+  }
+});
+
+app.post('/products', terminalOperator(['StoreManager', 'StoreOwner']), async (req, res) => {
+  const { cutName, category, unitPricePerKg, initialWeightKg = 0, expirationDate } = req.body;
+  const parsedPrice = Number(unitPricePerKg);
+  const parsedInitialWeight = Number(initialWeightKg);
+
+  if (
+    typeof cutName !== 'string' ||
+    !cutName.trim() ||
+    typeof category !== 'string' ||
+    !category.trim() ||
+    category.trim().length > 50 ||
+    !Number.isFinite(parsedPrice) ||
+    parsedPrice <= 0
+  ) {
+    return res.status(422).json({ error: { code: 'VALIDATION_ERROR', message: 'Cut name, a category of 1 to 50 characters, and a positive price per kg are required.' } });
+  }
+  if (!Number.isFinite(parsedInitialWeight) || parsedInitialWeight < 0) {
+    return res.status(422).json({ error: { code: 'INVALID_WEIGHT', message: 'Initial stock weight cannot be negative.' } });
+  }
+
+  let session;
+  try {
+    const db = getDatabase();
+    const trimmedCutName = cutName.trim();
+    const categoryName = await registerCategory(db, category.trim(), req.auth.userId);
+    const client = getClient();
+    session = client.startSession();
+    let product;
+    await session.withTransaction(async () => {
+      const existing = await db.collection('meat_cuts').findOne({
+        cutName: { $regex: `^${trimmedCutName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' },
+      }, { session });
+      if (existing) {
+        throw Object.assign(new Error(`"${trimmedCutName}" already exists in the catalog.`), {
+          status: 409,
+          code: 'DUPLICATE_CUT',
+        });
+      }
+
+      product = {
+        cutName: trimmedCutName,
+        category: categoryName,
+        unitPricePerKg: Number(parsedPrice.toFixed(2)),
+        isActive: true,
+      };
+      const insert = await db.collection('meat_cuts').insertOne(product, { session });
+      product._id = insert.insertedId;
+
+      if (parsedInitialWeight > 0) {
+        const received = new Date();
+        const exp = dateValue(expirationDate) || new Date(received.getTime() + 7 * 86400000);
+        await db.collection('inventory_batches').insertOne({
+          productId: product._id,
+          availableWeightKg: Number(parsedInitialWeight.toFixed(3)),
+          receivedDate: received,
+          expirationDate: exp,
+        }, { session });
+      }
+    });
+    res.status(201).json(legacyProduct(product, parsedInitialWeight));
+  } catch (err) {
+    const status = err.status || 500;
+    console.error(err);
+    res.status(status).json({
+      error: {
+        code: err.code || 'SERVER_ERROR',
+        message: status === 500 ? 'Failed to create new meat cut.' : err.message,
+      },
+    });
+  } finally {
+    if (session) await session.endSession();
+  }
+});
+
 
 app.get('/batches', async (req, res) => {
   try {
-    const [rows] = await pool.query(`
-      SELECT 
-        b.batchID,
-        b.productID,
-        m.cutName,
-        m.category,
-        b.availableWeightKg,
-        b.receivedDate,
-        b.expirationDate
-      FROM inventory_batches b
-      JOIN meat_cuts m ON b.productID = m.productID
-      WHERE b.availableWeightKg > 0
-      ORDER BY b.expirationDate ASC, b.receivedDate ASC, b.batchID ASC
-    `);
-    res.status(200).json(rows);
+    const db = getDatabase();
+    const batches = await db.collection('inventory_batches').find({ availableWeightKg: { $gt: 0 } })
+      .sort({ expirationDate: 1, receivedDate: 1, _id: 1 }).toArray();
+    const productIds = [...new Set(batches.map((batch) => batch.productId?.toHexString?.()).filter(Boolean))]
+      .map((id) => new ObjectId(id));
+    const products = await db.collection('meat_cuts').find({ _id: { $in: productIds } }).toArray();
+    const productMap = new Map(products.map((product) => [product._id.toHexString(), product]));
+
+    res.json(batches.map((batch) => {
+      const product = productMap.get(batch.productId?.toHexString?.());
+      return legacyBatch({ ...batch, category: product?.category }, product?.cutName || 'Unknown cut');
+    }));
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to fetch inventory batches.' } });
   }
 });
 
-app.post('/batches', async (req, res) => {
-  const { productID, availableWeightKg, receivedDate, expirationDate } = req.body;
-  const parsedWeight = parseFloat(availableWeightKg);
+app.post('/batches', terminalOperator(['StoreManager', 'StoreOwner']), async (req, res) => {
+  const productId = asObjectId(req.body.productId || req.body.productID);
+  const weight = parseFloat(req.body.availableWeightKg);
+  const receivedDate = dateValue(req.body.receivedDate);
+  const expirationDate = dateValue(req.body.expirationDate);
 
-  if (!productID || isNaN(parsedWeight) || parsedWeight <= 0 || !receivedDate || !expirationDate) {
-    return res.status(422).json({
-      error: {
-        code: 'VALIDATION_ERROR',
-        message: 'productID, positive availableWeightKg, receivedDate, and expirationDate are required.'
-      }
-    });
+  if (!productId || Number.isNaN(weight) || weight <= 0 || !receivedDate || !expirationDate) {
+    return res.status(422).json({ error: { code: 'VALIDATION_ERROR', message: 'productID, positive availableWeightKg, receivedDate, and expirationDate are required.' } });
+  }
+  if (expirationDate < receivedDate) {
+    return res.status(422).json({ error: { code: 'INVALID_DATES', message: 'Expiration date cannot be earlier than the received date.' } });
   }
 
-  if (new Date(expirationDate) < new Date(receivedDate)) {
-    return res.status(422).json({
-      error: {
-        code: 'INVALID_DATES',
-        message: 'Expiration date cannot be earlier than the received date.'
-      }
-    });
-  }
-
+  let session;
   try {
-    const [productRows] = await pool.query('SELECT cutName FROM meat_cuts WHERE productID = ?', [productID]);
-    if (productRows.length === 0) {
-      return res.status(404).json({
-        error: { code: 'PRODUCT_NOT_FOUND', message: `Meat cut ID ${productID} does not exist.` }
-      });
-    }
+    const db = getDatabase();
+    const client = getClient();
+    session = client.startSession();
+    let product;
+    let batch;
+    let insertedId;
+    await session.withTransaction(async () => {
+      product = await db.collection('meat_cuts').findOne(
+        { _id: productId, isActive: { $ne: false } },
+        { session }
+      );
+      if (!product) {
+        throw Object.assign(new Error(`Meat cut ID ${req.body.productID || req.body.productId} does not exist or is inactive.`), {
+          status: 404,
+          code: 'PRODUCT_NOT_FOUND',
+        });
+      }
 
-    const [result] = await pool.query(
-      'INSERT INTO inventory_batches (productID, availableWeightKg, receivedDate, expirationDate) VALUES (?, ?, ?, ?)',
-      [Number(productID), Number(parsedWeight.toFixed(3)), receivedDate, expirationDate]
-    );
-
-    res.status(201).json({
-      batchID: result.insertId,
-      productID: Number(productID),
-      cutName: productRows[0].cutName,
-      availableWeightKg: Number(parsedWeight.toFixed(3)),
-      receivedDate,
-      expirationDate
+      const productLock = await db.collection('meat_cuts').updateOne(
+        { _id: productId, isActive: { $ne: false } },
+        { $set: { isActive: true } },
+        { session }
+      );
+      if (productLock.matchedCount !== 1) {
+        throw Object.assign(new Error('Product is no longer active.'), { status: 404, code: 'PRODUCT_NOT_FOUND' });
+      }
+      batch = { productId, availableWeightKg: Number(weight.toFixed(3)), receivedDate, expirationDate };
+      const result = await db.collection('inventory_batches').insertOne(batch, { session });
+      insertedId = result.insertedId;
     });
+    res.status(201).json(legacyBatch({ ...batch, _id: insertedId }, product.cutName));
   } catch (err) {
+    const status = err.status || 500;
     console.error(err);
-    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to log incoming batch.' } });
+    res.status(status).json({
+      error: {
+        code: err.code || 'SERVER_ERROR',
+        message: status === 500 ? 'Failed to log incoming batch.' : err.message,
+      },
+    });
+  } finally {
+    if (session) await session.endSession();
   }
 });
 
 app.get('/spoilage', async (req, res) => {
   try {
-    const [rows] = await pool.query(`
-      SELECT 
-        s.spoilageID,
-        s.batchID,
-        m.cutName,
-        s.weightKg,
-        s.reason,
-        u.username AS loggedByName,
-        s.loggedAt
-      FROM spoilage_logs s
-      JOIN inventory_batches b ON s.batchID = b.batchID
-      JOIN meat_cuts m ON b.productID = m.productID
-      JOIN users u ON s.loggedBy = u.userID
-      ORDER BY s.loggedAt DESC, s.spoilageID DESC
-      LIMIT 20
-    `);
-    res.status(200).json(rows);
+    const db = getDatabase();
+    const logs = await db.collection('spoilage_logs').find({}).sort({ loggedAt: -1, _id: -1 }).limit(20).toArray();
+    const batchIds = [...new Set(logs.map((log) => log.batchId?.toHexString?.()).filter(Boolean))].map((id) => new ObjectId(id));
+    const batches = await db.collection('inventory_batches').find({ _id: { $in: batchIds } }).toArray();
+    const products = await db.collection('meat_cuts').find({ _id: { $in: [...new Set(batches.map((batch) => batch.productId))] } }).toArray();
+    const batchMap = new Map(batches.map((batch) => [batch._id.toHexString(), batch]));
+    const productMap = new Map(products.map((product) => [product._id.toHexString(), product]));
+    const userIds = [...new Set(logs.map((log) => log.loggedBy).filter((id) => id instanceof ObjectId))];
+    const users = await db.collection('users').find({ _id: { $in: userIds } }).toArray();
+    const userMap = new Map(users.map((user) => [user._id.toHexString(), user]));
+
+    res.json(logs.map((log) => {
+      const batch = batchMap.get(log.batchId?.toHexString?.());
+      const product = batch ? productMap.get(batch.productId?.toHexString?.()) : null;
+      const user = log.loggedBy?.toHexString ? userMap.get(log.loggedBy.toHexString()) : null;
+      return {
+        spoilageID: log._id.toHexString(),
+        batchID: log.batchId?.toHexString?.() || log.batchId,
+        cutName: product?.cutName || 'Unknown cut',
+        weightKg: Number(log.weightKg),
+        reason: log.reason,
+        loggedByName: user?.username || '',
+        loggedAt: formatDate(log.loggedAt),
+      };
+    }));
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to fetch spoilage logs.' } });
   }
 });
 
-app.post('/spoilage', async (req, res) => {
-  const { batchID, weightKg, reason, loggedBy = 2 } = req.body;
-  const parsedWeight = parseFloat(weightKg);
+app.post('/spoilage', terminalOperator(['StoreManager', 'StoreOwner']), async (req, res) => {
+  const rawBatchId = req.body.batchId ?? req.body.batchID;
+  const batchId = typeof rawBatchId === 'string' ? asObjectId(rawBatchId.trim()) : null;
+  const rawWeight = req.body.weightKg;
+  const weight = typeof rawWeight === 'number'
+    ? rawWeight
+    : typeof rawWeight === 'string' && rawWeight.trim()
+      ? Number(rawWeight)
+      : Number.NaN;
+  const reason = typeof req.body.reason === 'string' ? req.body.reason.trim() : '';
 
-  if (!batchID || isNaN(parsedWeight) || parsedWeight <= 0 || !reason || !reason.trim()) {
-    return res.status(422).json({
-      error: {
-        code: 'VALIDATION_ERROR',
-        message: 'batchID, positive weightKg, and a reason are required.'
-      }
-    });
+  if (rawBatchId === undefined || rawBatchId === null || rawBatchId === '') {
+    return res.status(400).json({ error: { code: 'INVALID_BATCH_ID', message: 'A valid batchId is required.' } });
+  }
+  if (!batchId) {
+    return res.status(400).json({ error: { code: 'INVALID_BATCH_ID', message: 'A valid batchId is required.' } });
+  }
+  if (!Number.isFinite(weight) || weight <= 0) {
+    return res.status(400).json({ error: { code: 'INVALID_WEIGHT', message: 'weightKg must be a number greater than zero.' } });
+  }
+  if (!reason) {
+    return res.status(400).json({ error: { code: 'INVALID_REASON', message: 'A reason is required.' } });
+  }
+  if (!req.auth?.userId || !(req.auth.userId instanceof ObjectId)) {
+    return res.status(409).json({ error: { code: 'OPERATOR_NOT_CONFIGURED', message: 'A valid terminal operator is required to record spoilage.' } });
   }
 
-  const conn = await pool.getConnection();
+  let session;
   try {
-    await conn.beginTransaction();
-
-    const [batches] = await conn.query(
-      `SELECT b.batchID, b.availableWeightKg, m.cutName 
-       FROM inventory_batches b
-       JOIN meat_cuts m ON b.productID = m.productID
-       WHERE b.batchID = ? FOR UPDATE`,
-      [Number(batchID)]
-    );
-
-    if (batches.length === 0) {
-      await conn.rollback();
-      return res.status(404).json({
-        error: { code: 'BATCH_NOT_FOUND', message: `Batch #${batchID} was not found.` }
-      });
-    }
-
-    const batch = batches[0];
-    const currentAvail = parseFloat(batch.availableWeightKg);
-
-    if (currentAvail + 1e-9 < parsedWeight) {
-      await conn.rollback();
-      return res.status(422).json({
-        error: {
-          code: 'INSUFFICIENT_BATCH_STOCK',
-          message: `Cannot log ${parsedWeight.toFixed(2)} kg spoilage. Batch #${batchID} (${batch.cutName}) only has ${currentAvail.toFixed(2)} kg.`
-        }
-      });
-    }
-
-    const updatedWeight = Number((currentAvail - parsedWeight).toFixed(3));
-
-    await conn.query(
-      'UPDATE inventory_batches SET availableWeightKg = ? WHERE batchID = ?',
-      [updatedWeight, Number(batchID)]
-    );
-
-    const [insertResult] = await conn.query(
-      'INSERT INTO spoilage_logs (batchID, weightKg, reason, loggedBy) VALUES (?, ?, ?, ?)',
-      [Number(batchID), Number(parsedWeight.toFixed(3)), reason.trim(), Number(loggedBy)]
-    );
-
-    await conn.commit();
-
+    const db = getDatabase();
+    const client = getClient();
+    session = client.startSession();
+    let result;
+    let remaining;
+    let product;
+    let loggedBy;
+    await session.withTransaction(async () => {
+      const batch = await db.collection('inventory_batches').findOne({ _id: batchId }, { session });
+      if (!batch) throw Object.assign(new Error(`Batch ${rawBatchId} was not found.`), { status: 404, code: 'BATCH_NOT_FOUND' });
+      const current = Number(batch.availableWeightKg);
+      if (current + 1e-9 < weight) {
+        throw Object.assign(new Error(`Cannot deduct ${weight.toFixed(2)} kg. This batch has ${current.toFixed(2)} kg available.`), { status: 422, code: 'INSUFFICIENT_BATCH_STOCK' });
+      }
+      remaining = Number((current - weight).toFixed(3));
+      const update = await db.collection('inventory_batches').updateOne(
+        { _id: batchId, availableWeightKg: { $gte: weight } },
+        { $set: { availableWeightKg: remaining } },
+        { session }
+      );
+      if (update.matchedCount !== 1) {
+        throw Object.assign(new Error('Batch stock changed during submission. Refresh inventory and try again.'), { status: 422, code: 'INSUFFICIENT_BATCH_STOCK' });
+      }
+      product = await db.collection('meat_cuts').findOne(
+        { _id: batch.productId, isActive: { $ne: false } },
+        { session }
+      );
+      if (!product) {
+        throw Object.assign(new Error('The product is no longer active.'), { status: 404, code: 'PRODUCT_NOT_FOUND' });
+      }
+      const activeProductUpdate = await db.collection('meat_cuts').updateOne(
+        { _id: product._id, isActive: { $ne: false } },
+        { $set: { isActive: true } },
+        { session }
+      );
+      if (activeProductUpdate.matchedCount !== 1) {
+        throw Object.assign(new Error('The product is no longer active.'), { status: 404, code: 'PRODUCT_NOT_FOUND' });
+      }
+      loggedBy = req.auth.userId;
+      const log = { batchId, weightKg: Number(weight.toFixed(3)), reason, loggedBy, loggedAt: new Date() };
+      result = await db.collection('spoilage_logs').insertOne(log, { session });
+    });
     res.status(201).json({
-      spoilageID: insertResult.insertId,
-      batchID: Number(batchID),
-      cutName: batch.cutName,
-      weightKg: Number(parsedWeight.toFixed(3)),
-      remainingBatchWeightKg: updatedWeight,
-      reason: reason.trim(),
-      loggedBy: Number(loggedBy)
+      spoilageID: result.insertedId.toHexString(),
+      batchID: batchId.toHexString(),
+      cutName: product?.cutName || 'Unknown cut',
+      weightKg: weight,
+      remainingBatchWeightKg: remaining,
+      reason,
+      loggedBy,
     });
   } catch (err) {
-    await conn.rollback();
+    const status = err.status || 500;
     console.error(err);
-    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to record spoilage log.' } });
+    res.status(status).json({ error: { code: err.code || 'SERVER_ERROR', message: status === 500 ? 'Failed to record spoilage log.' : err.message } });
   } finally {
-    conn.release();
+    if (session) await session.endSession();
   }
 });
 
 app.get('/sales', async (req, res) => {
   try {
-    const [sales] = await pool.query(`
-      SELECT 
-        s.transactionID,
-        s.referenceNumber,
-        s.cashierID,
-        u.username AS cashierName,
-        s.transactionDate,
-        s.totalAmount,
-        s.paymentType,
-        s.paymentReference
-      FROM sales_transactions s
-      JOIN users u ON s.cashierID = u.userID
-      ORDER BY s.transactionDate DESC, s.transactionID DESC
-      LIMIT 30
-    `);
-    res.status(200).json(sales);
+    const db = getDatabase();
+    const sales = await db.collection('sales_transactions').find({}).sort({ transactionDate: -1, _id: -1 }).limit(30).toArray();
+    const cashierIds = [...new Set(sales.map((sale) => sale.cashierId).filter((id) => id instanceof ObjectId))];
+    const users = await db.collection('users').find({ _id: { $in: cashierIds } }).toArray();
+    const userMap = new Map(users.map((user) => [user._id.toHexString(), user]));
+
+    res.json(sales.map((sale) => ({
+      transactionID: sale._id.toHexString(),
+      referenceNumber: sale.referenceNumber,
+      cashierID: sale.cashierId?.toHexString?.() || sale.cashierId,
+      cashierName: sale.cashierId?.toHexString ? userMap.get(sale.cashierId.toHexString())?.username || '' : '',
+      transactionDate: formatDate(sale.transactionDate),
+      totalAmount: Number(sale.totalAmount),
+      paymentType: sale.paymentType,
+      paymentReference: sale.paymentReference || null,
+    })));
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to fetch sales history.' } });
@@ -335,51 +839,34 @@ app.get('/sales', async (req, res) => {
 });
 
 app.get('/sales/:id', async (req, res) => {
-  const { id } = req.params;
-
   try {
-    const [sales] = await pool.query(
-      `SELECT 
-        s.transactionID,
-        s.referenceNumber,
-        s.cashierID,
-        u.username AS cashierName,
-        s.transactionDate,
-        s.totalAmount,
-        s.paymentType,
-        s.paymentReference
-      FROM sales_transactions s
-      JOIN users u ON s.cashierID = u.userID
-      WHERE s.transactionID = ?`,
-      [id]
-    );
+    const id = asObjectId(req.params.id);
+    if (!id) return res.status(404).json({ error: { code: 'RECEIPT_NOT_FOUND', message: 'Receipt was not found.' } });
+    const db = getDatabase();
+    const sale = await db.collection('sales_transactions').findOne({ _id: id });
+    if (!sale) return res.status(404).json({ error: { code: 'RECEIPT_NOT_FOUND', message: `Receipt #${req.params.id} was not found.` } });
+    const cashier = sale.cashierId ? await db.collection('users').findOne({ _id: sale.cashierId }) : null;
+    const lineItems = (sale.lineItems || []).map((line, index) => ({
+      lineItemID: `${sale._id.toHexString()}-${index}`,
+      transactionID: sale._id.toHexString(),
+      productID: line.productId?.toHexString?.() || line.productId,
+      cutName: line.cutNameSnapshot,
+      batchID: line.batchId?.toHexString?.() || line.batchId,
+      itemWeight: Number(line.itemWeight),
+      unitPriceAtSale: Number(line.unitPriceAtSale),
+      subtotal: Number(line.subtotal),
+    }));
 
-    if (sales.length === 0) {
-      return res.status(404).json({
-        error: { code: 'RECEIPT_NOT_FOUND', message: `Receipt #${id} was not found.` }
-      });
-    }
-
-    const [lineItems] = await pool.query(
-      `SELECT 
-        tli.lineItemID,
-        tli.transactionID,
-        tli.productID,
-        m.cutName,
-        tli.batchID,
-        tli.itemWeight,
-        tli.unitPriceAtSale,
-        tli.subtotal
-      FROM transaction_line_items tli
-      JOIN meat_cuts m ON tli.productID = m.productID
-      WHERE tli.transactionID = ?
-      ORDER BY tli.lineItemID ASC`,
-      [id]
-    );
-
-    res.status(200).json({
-      ...sales[0],
-      lineItems
+    res.json({
+      transactionID: sale._id.toHexString(),
+      referenceNumber: sale.referenceNumber,
+      cashierID: sale.cashierId?.toHexString?.() || sale.cashierId,
+      cashierName: cashier?.username || '',
+      transactionDate: formatDate(sale.transactionDate),
+      totalAmount: Number(sale.totalAmount),
+      paymentType: sale.paymentType,
+      paymentReference: sale.paymentReference || null,
+      lineItems,
     });
   } catch (err) {
     console.error(err);
@@ -387,160 +874,170 @@ app.get('/sales/:id', async (req, res) => {
   }
 });
 
-app.post('/sales', async (req, res) => {
-  const { cashierID = 1, paymentType = 'Cash', paymentReference = '', lineItems } = req.body;
-
-  if (!Array.isArray(lineItems) || lineItems.length === 0) {
-    return res.status(422).json({
-      error: { code: 'EMPTY_CART', message: 'At least one meat cut item is required to checkout.' }
-    });
+app.post('/sales', terminalOperator(['Cashier', 'StoreManager', 'StoreOwner']), async (req, res) => {
+  if (!Array.isArray(req.body.lineItems) || req.body.lineItems.length === 0) {
+    return res.status(422).json({ error: { code: 'EMPTY_CART', message: 'At least one meat cut item is required to checkout.' } });
   }
 
-  const conn = await pool.getConnection();
   try {
-    await conn.beginTransaction();
+    const db = getDatabase();
+    const client = getClient();
+    const session = client.startSession();
+    let response;
+    await session.withTransaction(async () => {
+      let totalAmount = 0;
+      const recordedLineItems = [];
 
-    let totalAmount = 0;
-    const preparedDeductions = [];
+      for (const item of req.body.lineItems) {
+        const productId = asObjectId(item.productID);
+        const weight = parseFloat(item.itemWeight);
+        if (!productId || Number.isNaN(weight) || weight <= 0) {
+          throw Object.assign(new Error('Each line item must have a valid productID and positive itemWeight (kg).'), { status: 422, code: 'INVALID_WEIGHT' });
+        }
+        const product = await db.collection('meat_cuts').findOne(
+          { _id: productId, isActive: { $ne: false } },
+          { session }
+        );
+        if (!product) throw Object.assign(new Error(`Meat cut ID ${item.productID} not found.`), { status: 404, code: 'PRODUCT_NOT_FOUND' });
+        const productLock = await db.collection('meat_cuts').updateOne(
+          { _id: productId, isActive: { $ne: false } },
+          { $set: { isActive: true } },
+          { session }
+        );
+        if (productLock.matchedCount !== 1) {
+          throw Object.assign(new Error(`${product.cutName} is no longer active.`), { status: 404, code: 'PRODUCT_NOT_FOUND' });
+        }
 
-    for (const item of lineItems) {
-      const productID = Number(item.productID);
-      let remainingWeightToFulfill = parseFloat(item.itemWeight);
+        let remaining = weight;
+        const batches = await db.collection('inventory_batches').find(
+          { productId, availableWeightKg: { $gt: 0 } },
+          { session }
+        ).sort({ expirationDate: 1, receivedDate: 1, _id: 1 }).toArray();
+        const businessDate = manilaDate();
+        const eligibleBatches = batches.filter((batch) => !isExpiredBatch(batch, businessDate));
+        const available = eligibleBatches.reduce((sum, batch) => sum + Number(batch.availableWeightKg), 0);
+        if (available + 1e-9 < remaining) {
+          const expiredWeight = batches
+            .filter((batch) => isExpiredBatch(batch, businessDate))
+            .reduce((sum, batch) => sum + Number(batch.availableWeightKg), 0);
+          const message = expiredWeight > 0
+            ? `Not enough unexpired stock for ${product.cutName}. Requested: ${weight.toFixed(2)} kg, unexpired available: ${available.toFixed(2)} kg. Expired inventory is excluded.`
+            : `Not enough stock for ${product.cutName}. Requested: ${weight.toFixed(2)} kg, Available: ${available.toFixed(2)} kg.`;
+          throw Object.assign(new Error(message), { status: 422, code: 'INSUFFICIENT_STOCK' });
+        }
 
-      if (!productID || isNaN(remainingWeightToFulfill) || remainingWeightToFulfill <= 0) {
-        await conn.rollback();
-        return res.status(422).json({
-          error: { code: 'INVALID_WEIGHT', message: 'Each line item must have a valid productID and positive itemWeight (kg).' }
-        });
+        for (const batch of eligibleBatches) {
+          if (remaining <= 0.0001) break;
+          const batchAvailable = Number(batch.availableWeightKg);
+          const deduct = Math.min(batchAvailable, remaining);
+          const remainingBatch = Number((batchAvailable - deduct).toFixed(3));
+          const subtotal = Number((deduct * Number(product.unitPricePerKg)).toFixed(2));
+          await db.collection('inventory_batches').updateOne(
+            { _id: batch._id },
+            { $set: { availableWeightKg: remainingBatch } },
+            { session }
+          );
+          totalAmount = Number((totalAmount + subtotal).toFixed(2));
+          remaining = Number((remaining - deduct).toFixed(3));
+          recordedLineItems.push({
+            productId,
+            cutNameSnapshot: product.cutName,
+            batchId: batch._id,
+            itemWeight: Number(deduct.toFixed(3)),
+            unitPriceAtSale: Number(product.unitPricePerKg),
+            subtotal,
+          });
+        }
       }
 
-      const [productRows] = await conn.query(
-        'SELECT productID, cutName, unitPricePerKg FROM meat_cuts WHERE productID = ?',
-        [productID]
-      );
-      if (productRows.length === 0) {
-        await conn.rollback();
-        return res.status(404).json({
-          error: { code: 'PRODUCT_NOT_FOUND', message: `Meat cut ID ${productID} not found.` }
-        });
-      }
+      let cashierId = req.auth?.userId || asObjectId(req.body.cashierID);
+      if (!cashierId) cashierId = (await db.collection('users').findOne({ role: 'Cashier' }, { session }))?._id || null;
+      const paymentType = req.body.paymentType || 'Cash';
+      const paymentReference = req.body.paymentReference && String(req.body.paymentReference).trim()
+        ? String(req.body.paymentReference).trim()
+        : null;
 
-      const product = productRows[0];
-      const lockedPrice = parseFloat(product.unitPricePerKg);
-
-      const [batches] = await conn.query(
-        `SELECT batchID, availableWeightKg 
-         FROM inventory_batches 
-         WHERE productID = ? AND availableWeightKg > 0 
-         ORDER BY expirationDate ASC, receivedDate ASC, batchID ASC 
-         FOR UPDATE`,
-        [productID]
-      );
-
-      const totalAvailable = batches.reduce((sum, b) => sum + parseFloat(b.availableWeightKg), 0);
-      if (totalAvailable + 1e-9 < remainingWeightToFulfill) {
-        await conn.rollback();
-        return res.status(422).json({
-          error: {
-            code: 'INSUFFICIENT_STOCK',
-            message: `Not enough stock for ${product.cutName}. Requested: ${remainingWeightToFulfill.toFixed(2)} kg, Available: ${totalAvailable.toFixed(2)} kg.`
-          }
-        });
-      }
-
-      for (const batch of batches) {
-        if (remainingWeightToFulfill <= 0.0001) break;
-
-        const batchAvail = parseFloat(batch.availableWeightKg);
-        const deductKg = Math.min(batchAvail, remainingWeightToFulfill);
-        const newBatchWeight = Number((batchAvail - deductKg).toFixed(3));
-        const lineSubtotal = Number((deductKg * lockedPrice).toFixed(2));
-
-        totalAmount = Number((totalAmount + lineSubtotal).toFixed(2));
-        remainingWeightToFulfill = Number((remainingWeightToFulfill - deductKg).toFixed(3));
-
-        preparedDeductions.push({
-          batchID: batch.batchID,
-          newBatchWeight,
-          productID,
-          cutName: product.cutName,
-          deductKg: Number(deductKg.toFixed(3)),
-          unitPriceAtSale: lockedPrice,
-          subtotal: lineSubtotal
-        });
-      }
-    }
-
-    const todayStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const tempRef = `TMP-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-
-    const [saleResult] = await conn.query(
-      'INSERT INTO sales_transactions (referenceNumber, cashierID, totalAmount, paymentType, paymentReference) VALUES (?, ?, ?, ?, ?)',
-      [
-        tempRef,
-        cashierID,
-        totalAmount.toFixed(2),
+      const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      const sale = {
+        referenceNumber: `TMP-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        cashierId,
+        transactionDate: new Date(),
+        totalAmount: Number(totalAmount.toFixed(2)),
         paymentType,
-        paymentReference && paymentReference.trim() ? paymentReference.trim() : null
-      ]
-    );
-
-    const transactionID = saleResult.insertId;
-    const referenceNumber = `JDS-${todayStamp}-${String(transactionID).padStart(4, '0')}`;
-
-    await conn.query(
-      'UPDATE sales_transactions SET referenceNumber = ? WHERE transactionID = ?',
-      [referenceNumber, transactionID]
-    );
-
-    const recordedLineItems = [];
-    for (const d of preparedDeductions) {
-      await conn.query(
-        'UPDATE inventory_batches SET availableWeightKg = ? WHERE batchID = ?',
-        [d.newBatchWeight, d.batchID]
+        paymentReference,
+        lineItems: recordedLineItems,
+      };
+      const result = await db.collection('sales_transactions').insertOne(sale, { session });
+      const referenceNumber = `JDS-${stamp}-${result.insertedId.toHexString().slice(-4).toUpperCase()}`;
+      await db.collection('sales_transactions').updateOne(
+        { _id: result.insertedId },
+        { $set: { referenceNumber } },
+        { session }
       );
-
-      const [lineResult] = await conn.query(
-        `INSERT INTO transaction_line_items 
-         (transactionID, productID, batchID, itemWeight, unitPriceAtSale, subtotal) 
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [transactionID, d.productID, d.batchID, d.deductKg, d.unitPriceAtSale.toFixed(2), d.subtotal.toFixed(2)]
-      );
-
-      recordedLineItems.push({
-        lineItemID: lineResult.insertId,
-        transactionID,
-        productID: d.productID,
-        cutName: d.cutName,
-        batchID: d.batchID,
-        itemWeight: d.deductKg,
-        unitPriceAtSale: d.unitPriceAtSale,
-        subtotal: d.subtotal
-      });
-    }
-
-    await conn.commit();
-
-    res.status(201).json({
-      transactionID,
-      referenceNumber,
-      cashierID,
-      transactionDate: new Date().toISOString(),
-      paymentType,
-      paymentReference: paymentReference && paymentReference.trim() ? paymentReference.trim() : null,
-      totalAmount,
-      lineItems: recordedLineItems
+      sale.referenceNumber = referenceNumber;
+      response = {
+        transactionID: result.insertedId.toHexString(),
+        referenceNumber,
+        cashierID: cashierId?.toHexString?.() || cashierId,
+        transactionDate: sale.transactionDate.toISOString(),
+        paymentType,
+        paymentReference,
+        totalAmount: sale.totalAmount,
+        lineItems: recordedLineItems.map((line) => ({
+          lineItemID: `${result.insertedId.toHexString()}-${recordedLineItems.indexOf(line)}`,
+          transactionID: result.insertedId.toHexString(),
+          productID: line.productId.toHexString(),
+          cutName: line.cutNameSnapshot,
+          batchID: line.batchId.toHexString(),
+          itemWeight: line.itemWeight,
+          unitPriceAtSale: line.unitPriceAtSale,
+          subtotal: line.subtotal,
+        })),
+      };
     });
+    await session.endSession();
+    res.status(201).json(response);
   } catch (err) {
-    await conn.rollback();
+    const status = err.status || 500;
     console.error(err);
-    res.status(500).json({ error: { code: 'SERVER_ERROR', message: 'Failed to process sale transaction.' } });
-  } finally {
-    conn.release();
+    res.status(status).json({
+      error: {
+        code: err.code || 'SERVER_ERROR',
+        message: status === 500 ? 'Failed to process sale transaction.' : err.message,
+      },
+    });
   }
 });
 
-const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => {
-  console.log(`JD's Meatshop API running on http://localhost:${PORT}`);
-});
+const PORT = process.env.PORT || 5001;
+
+async function start() {
+  try {
+    await connectDatabase();
+    const db = getDatabase();
+    await Promise.all([
+      db.collection('meat_cuts').createIndex({ cutName: 1 }, { unique: false }),
+      db.collection('product_categories').createIndex({ normalizedName: 1 }, { unique: true }),
+      db.collection('inventory_batches').createIndex({ productId: 1, expirationDate: 1 }),
+      db.collection('sales_transactions').createIndex({ referenceNumber: 1 }, { unique: true }),
+      db.collection('spoilage_logs').createIndex({ loggedAt: -1 }),
+      db.collection('users').createIndex({ username: 1 }, { unique: true }),
+    ]);
+    await syncProductCategories(db);
+    app.listen(PORT, () => console.log(`JD's Meatshop MongoDB API running on http://localhost:${PORT}`));
+  } catch (err) {
+    console.error('MongoDB startup failed:', err.message);
+    process.exit(1);
+  }
+}
+
+start();
+
+async function shutdown(signal) {
+  console.log(`Received ${signal}; closing MongoDB connection.`);
+  await closeDatabase();
+  process.exit(0);
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
